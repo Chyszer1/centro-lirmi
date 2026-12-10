@@ -19,6 +19,11 @@ const result = await esbuild.build({
 });
 
 const js = result.outputFiles[0].text.replace(/<\/script>/gi, "<\\/script>");
-const finalHtml = shell.replace("<!--APP_SCRIPT-->", `<script>${js}</script>`);
+const marker = "<!--APP_SCRIPT-->";
+const idx = shell.indexOf(marker);
+if (idx === -1) {
+  throw new Error(`Marker ${marker} not found in shell.html`);
+}
+const finalHtml = shell.slice(0, idx) + `<script>${js}</script>` + shell.slice(idx + marker.length);
 fs.writeFileSync(appHtmlPath, finalHtml, "utf-8");
 console.log(`Built ${appHtmlPath} (${(finalHtml.length / 1024).toFixed(1)} KB)`);

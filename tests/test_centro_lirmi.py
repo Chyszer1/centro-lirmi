@@ -121,6 +121,22 @@ class CentroLirmiTests(unittest.TestCase):
         reset = desktop_settings.reset_paths(self.data_dir)
         self.assertTrue(reset["sintesis"].startswith(docs_root))
 
+    def test_ui_app_html_is_valid_js_without_marker(self) -> None:
+        html_path = REPO_ROOT / "ui" / "app.html"
+        self.assertTrue(html_path.is_file())
+        html = html_path.read_text(encoding="utf-8")
+        self.assertNotIn("<!--APP_SCRIPT-->", html)
+        start = html.index("<script>") + len("<script>")
+        end = html.rindex("</script>")
+        js = html[start:end]
+        self.assertGreater(len(js), 50000)
+        node = shutil.which("node")
+        if node:
+            js_file = self.tmp / "bundle_check.js"
+            js_file.write_text(js, encoding="utf-8")
+            chk = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, msg=chk.stderr)
+
     def test_sanitized_template_has_no_legacy_names(self) -> None:
         tpl = REPO_ROOT / "assets" / "templates" / "monitoreo-base.docx"
         self.assertTrue(tpl.is_file())
@@ -227,15 +243,15 @@ class CentroLirmiTests(unittest.TestCase):
         # Prepare release artifacts served by local HTTP server
         rel_dir = self.tmp / "releases_srv"
         rel_dir.mkdir()
-        zip_v101 = rel_dir / "centro-lirmi-win64-app-v1.0.1.zip"
-        sha_v101 = _make_bundle_zip(REPO_ROOT, zip_v101, override_version="1.0.1")
-        (rel_dir / "centro-lirmi-win64-app-v1.0.1.zip.sha256").write_text(f"{sha_v101}  {zip_v101.name}\n", encoding="utf-8")
+        zip_v101 = rel_dir / "centro-lirmi-win64-app-v1.1.0.zip"
+        sha_v101 = _make_bundle_zip(REPO_ROOT, zip_v101, override_version="1.1.0")
+        (rel_dir / "centro-lirmi-win64-app-v1.1.0.zip.sha256").write_text(f"{sha_v101}  {zip_v101.name}\n", encoding="utf-8")
 
-        zip_bad_hash = rel_dir / "centro-lirmi-win64-app-v1.0.9.zip"
-        _make_bundle_zip(REPO_ROOT, zip_bad_hash, override_version="1.0.9")
+        zip_bad_hash = rel_dir / "centro-lirmi-win64-app-v1.9.0.zip"
+        _make_bundle_zip(REPO_ROOT, zip_bad_hash, override_version="1.9.0")
 
-        zip_broken = rel_dir / "centro-lirmi-win64-app-v1.0.2.zip"
-        sha_broken = _make_bundle_zip(REPO_ROOT, zip_broken, override_version="1.0.2", break_launcher=True)
+        zip_broken = rel_dir / "centro-lirmi-win64-app-v1.2.0.zip"
+        sha_broken = _make_bundle_zip(REPO_ROOT, zip_broken, override_version="1.2.0", break_launcher=True)
 
         class Handler(_QuietHandler):
             def __init__(self, *args, **kwargs):
@@ -274,12 +290,12 @@ class CentroLirmiTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     updater.apply_update(self.data_dir)
 
-            # 2. Launch v1.0.0 subprocess and perform live update -> v1.0.1 -> rollback -> v1.0.0
+            # 2. Launch current version subprocess and perform live update -> 1.1.0 -> rollback -> current
             manifest_file.write_text(
                 json.dumps(
                     {
-                        "tag_name": "v1.0.1",
-                        "body": "Prueba ficticia v1.0.1",
+                        "tag_name": "v1.1.0",
+                        "body": "Prueba ficticia v1.1.0",
                         "assets": [
                             {
                                 "name": zip_v101.name,
@@ -333,17 +349,17 @@ class CentroLirmiTests(unittest.TestCase):
             resp = json.loads(urllib.request.urlopen(req, timeout=15).read().decode("utf-8"))
             self.assertTrue(resp["structuredContent"]["restarting"])
 
-            # Wait for updated v1.0.1 server to come up
+            # Wait for updated 1.1.0 server to come up
             try:
-                h2 = _wait_health(runtime_file, expected_version="1.0.1", timeout=20.0)
+                h2 = _wait_health(runtime_file, expected_version="1.1.0", timeout=20.0)
             except AssertionError:
                 swap_log = self.data_dir / "backups" / "staging" / "apply_update.log"
                 web_log = self.data_dir / "centro_lirmi_web.log"
                 raise AssertionError(
-                    f"v1.0.1 failed.\nswap_log={swap_log.read_text(encoding='utf-8', errors='replace') if swap_log.is_file() else ''}\n"
+                    f"1.1.0 failed.\nswap_log={swap_log.read_text(encoding='utf-8', errors='replace') if swap_log.is_file() else ''}\n"
                     f"web_log={web_log.read_text(encoding='utf-8', errors='replace') if web_log.is_file() else ''}"
                 )
-            self.assertEqual(h2["version"], "1.0.1")
+            self.assertEqual(h2["version"], "1.1.0")
 
             # Data & Documentos Institucionales must be untouched
             self.assertEqual(engine.load_dataset(str(self.data_dir))["courses"][0]["course"]["name"], "Curso Test")
@@ -397,11 +413,11 @@ class CentroLirmiTests(unittest.TestCase):
                 _kill_pid(proc.pid)
                 proc.wait(timeout=5)
 
-            # 3. Verify automatic rollback if a new version (v1.0.2) fails /api/health
+            # 3. Verify automatic rollback if a new version (1.2.0) fails /api/health
             manifest_file.write_text(
                 json.dumps(
                     {
-                        "tag_name": "v1.0.2",
+                        "tag_name": "v1.2.0",
                         "assets": [
                             {
                                 "name": zip_broken.name,
@@ -436,7 +452,7 @@ class CentroLirmiTests(unittest.TestCase):
             last_status = None
             while time.time() < deadline_st:
                 cand = updater.get_last_update_status(self.data_dir)
-                if cand is not None and cand.get("action") == "update" and cand.get("version") == "1.0.2":
+                if cand is not None and cand.get("action") == "update" and cand.get("version") == "1.2.0":
                     last_status = cand
                     break
                 time.sleep(0.3)
