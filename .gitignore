@@ -1,0 +1,36 @@
+# Python / builds
+__pycache__/
+*.py[cod]
+.venv*/
+venv/
+build/
+dist/
+*.spec.bak
+
+# Node UI dependencies
+ui/node_modules/
+
+# Local runtime, student data, credentials & exports (NEVER commit)
+data/
+backups/
+chrome_lirmi_profile/
+lo_profile/
+cdp_latest_xls/
+*.log
+*_runtime.json
+latest_dataset.json
+folders.json
+profile_config.json
+pending_tracker.json
+rice_records.json
+monitoreo_notes.json
+monitoreo_custom_sources.json
+synthesis_overrides.json
+
+# Office / PDF files (except sanitized base template)
+*.xls
+*.xlsx
+*.pdf
+*.docx
+!assets/templates/monitoreo-base.docx
+!assets/templates/*.docx

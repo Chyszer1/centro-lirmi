@@ -1,0 +1,499 @@
+"""Fast read-only Lirmi CDP downloader & Chrome launcher for Centro Lirmi."""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import itertools
+import json
+import os
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import requests
+import websockets
+
+import app_paths
+import engine
+
+CDP_PORT = 9333
+LEGACY_CDP_PORT = 9222
+CDP_URL = f"http://127.0.0.1:{CDP_PORT}"
+
+
+def _cdp_is_up(cdp_url: str = CDP_URL) -> bool:
+    try:
+        with urllib.request.urlopen(f"{cdp_url}/json/version", timeout=1.5) as resp:
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8"))
+            return isinstance(data, dict) and bool(data.get("Browser") or data.get("webSocketDebuggerUrl"))
+    except Exception:
+        return False
+
+
+def _cdp_has_lirmi_tab(cdp_url: str) -> bool:
+    try:
+        with urllib.request.urlopen(f"{cdp_url}/json/list", timeout=1.5) as resp:
+            pages = json.loads(resp.read().decode("utf-8"))
+            return any("lirmi.com" in (p.get("url") or "") for p in pages if p.get("type") == "page")
+    except Exception:
+        return False
+
+
+def _read_devtools_port(data_dir: str | None) -> int | None:
+    if not data_dir:
+        return None
+    port_file = os.path.join(data_dir, "chrome_lirmi_profile", "DevToolsActivePort")
+    try:
+        with open(port_file, encoding="utf-8") as f:
+            first = f.readline().strip()
+            p = int(first)
+            return p if 1 <= p <= 65535 else None
+    except Exception:
+        return None
+
+
+def _resolve_cdp_url(data_dir: str | None = None, preferred_url: str | None = None) -> str | None:
+    """Find an active Chrome/Edge CDP endpoint across IPv4/IPv6 and current/legacy ports."""
+    ports: list[int] = []
+    file_port = _read_devtools_port(data_dir)
+    for p in (file_port, CDP_PORT, LEGACY_CDP_PORT):
+        if p and p not in ports:
+            ports.append(p)
+
+    candidates: list[str] = []
+    if preferred_url and preferred_url not in candidates:
+        candidates.append(preferred_url)
+    for p in ports:
+        for host in ("127.0.0.1", "[::1]"):
+            u = f"http://{host}:{p}"
+            if u not in candidates:
+                candidates.append(u)
+
+    up_urls = [u for u in candidates if _cdp_is_up(u)]
+    if not up_urls:
+        return None
+    for u in up_urls:
+        if _cdp_has_lirmi_tab(u):
+            return u
+    return up_urls[0]
+
+
+def _find_browser_exe() -> str | None:
+    return app_paths.find_browser()
+
+
+def launch_lirmi_browser(data_dir: str, cdp_url: str | None = None) -> dict:
+    """Launch a dedicated persistent Chrome/Edge window on port 9333 pointed at libro.lirmi.com."""
+    existing = _resolve_cdp_url(data_dir, preferred_url=cdp_url)
+    if existing:
+        return {
+            "status": "ALREADY_RUNNING",
+            "message": "El navegador Chrome Lirmi ya está abierto. Si aún no ingresas, inicia sesión ahí y luego presiona 'Sincronizar rápido'.",
+        }
+
+    exe = _find_browser_exe()
+    if not exe:
+        return {
+            "status": "NO_BROWSER",
+            "message": "No se encontró Chrome ni Edge en las rutas estándar de Windows.",
+        }
+
+    profile_dir = os.path.join(data_dir, "chrome_lirmi_profile")
+    os.makedirs(profile_dir, exist_ok=True)
+
+    creationflags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    subprocess.Popen(
+        [
+            exe,
+            f"--remote-debugging-port={CDP_PORT}",
+            f"--user-data-dir={profile_dir}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "https://libro.lirmi.com/",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+        creationflags=creationflags,
+    )
+
+    for _ in range(24):
+        time.sleep(0.25)
+        if _resolve_cdp_url(data_dir, preferred_url=cdp_url):
+            return {
+                "status": "LAUNCHED",
+                "message": "Se abrió Chrome Lirmi. Inicia sesión manualmente (si te la pide) y luego presiona 'Sincronizar rápido'.",
+            }
+
+    return {
+        "status": "TIMEOUT",
+        "message": "Se lanzó Chrome Lirmi, pero el puerto local tardó en responder. Espera unos segundos e intenta sincronizar.",
+    }
+
+
+async def _cdp_inspect_and_cookies(cdp_url: str, periodo_query: str, asignatura_query: str) -> dict:
+    with urllib.request.urlopen(f"{cdp_url}/json/list", timeout=4) as resp:
+        pages = json.loads(resp.read().decode("utf-8"))
+
+    page = next((p for p in pages if p.get("type") == "page" and "libro.lirmi.com" in p.get("url", "")), None)
+    if page is None:
+        page = next((p for p in pages if p.get("type") == "page" and "lirmi.com" in p.get("url", "")), None)
+    if page is None:
+        page = next((p for p in pages if p.get("type") == "page"), None)
+    if page is None:
+        return {"status": "NO_PAGE", "message": "No hay pestañas abiertas en Chrome Lirmi."}
+
+    async with websockets.connect(page["webSocketDebuggerUrl"], max_size=20_000_000) as sock:
+        ids = itertools.count(1)
+
+        async def call(method: str, params: dict | None = None) -> dict:
+            i = next(ids)
+            await sock.send(json.dumps({"id": i, "method": method, "params": params or {}}))
+            while True:
+                msg = json.loads(await sock.recv())
+                if msg.get("id") == i:
+                    return msg
+
+        await call("Page.enable")
+        await call("Runtime.enable")
+        await call("Network.enable")
+
+        async def eval_js(expr: str):
+            res = await call("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": True})
+            return res.get("result", {}).get("result", {}).get("value")
+
+        cur_url = await eval_js("window.location.href") or ""
+        if "login.lirmi.com" in cur_url:
+            return {"status": "AUTH_REQUIRED", "message": "Inicia sesión manualmente en la ventana de Chrome Lirmi y vuelve a presionar 'Sincronizar rápido'."}
+
+        if "libro.lirmi.com" not in cur_url:
+            await call("Page.navigate", {"url": "https://libro.lirmi.com/"})
+            for _ in range(24):
+                await asyncio.sleep(0.35)
+                cur_url = await eval_js("window.location.href") or ""
+                ready = await eval_js("document.readyState")
+                if "login.lirmi.com" in cur_url:
+                    return {"status": "AUTH_REQUIRED", "message": "Inicia sesión manualmente en la ventana de Chrome Lirmi y vuelve a presionar 'Sincronizar rápido'."}
+                if "libro.lirmi.com" in cur_url and ready == "complete":
+                    await asyncio.sleep(0.5)
+                    break
+
+        inspect_expr = """
+        (() => {
+          const st = window.__INITIAL_STATE__ || {};
+          const vue = document.querySelector('#app')?.__vue__ || null;
+          let libroVm = null;
+          const seen = new Set();
+          function walk(vm, depth) {
+            if (!vm || depth > 10 || seen.has(vm) || libroVm) return;
+            seen.add(vm);
+            if (Array.isArray(vm.ramos) || (Array.isArray(vm.cursos) && (vm.user_id || vm.userId))) {
+              libroVm = vm;
+              return;
+            }
+            for (const c of (vm.$children || [])) walk(c, depth + 1);
+          }
+          if (vue) walk(vue, 0);
+
+          const store = vue?.$store?.state || {};
+          const userId = libroVm?.user_id || libroVm?.userId || st.user?.id || st.user_id || vue?.user_id || vue?.userId || store.user?.id || null;
+          const selectedAsignaturaId = libroVm?.asignatura_id || libroVm?.asignaturaId || st.asignatura_id || vue?.asignatura_id || store.asignatura_id || null;
+          const selectedPeriodoId = libroVm?.periodoId || libroVm?.periodo_id || libroVm?.semestreId || st.periodo_id || vue?.periodo_id || store.periodo_id || null;
+          const rawPeriodos = libroVm?.semestres || libroVm?.periodos || st.periodos || vue?.periodos || store.periodos || [];
+          const rawRamos = libroVm?.ramos || [];
+          const rawAsignaturas = rawRamos.length ? rawRamos : (st.asignaturas || vue?.asignaturas || store.asignaturas || []);
+          const rawCursos = libroVm?.cursos || st.cursos || vue?.cursos || store.cursos || [];
+
+          const selectOptions = Array.from(document.querySelectorAll('select')).map(sel => {
+            const label = (sel.id || sel.name || sel.getAttribute('aria-label') || sel.closest('label')?.textContent || '').trim();
+            const opts = Array.from(sel.options || []).map(o => ({
+              text: (o.textContent || '').trim(),
+              value: o.value,
+              selected: !!o.selected
+            })).filter(o => o.text && o.value !== '');
+            return { label, value: sel.value, opts };
+          });
+
+          return {
+            url: window.location.href,
+            userId,
+            selectedAsignaturaId,
+            selectedPeriodoId,
+            periodos: rawPeriodos,
+            asignaturas: rawAsignaturas,
+            cursos: rawCursos,
+            selectOptions,
+            bodySample: (document.body?.innerText || '').slice(0, 350)
+          };
+        })()
+        """
+        meta = await eval_js(inspect_expr) or {}
+        if "login.lirmi.com" in (meta.get("url") or ""):
+            return {"status": "AUTH_REQUIRED", "message": "Inicia sesión manualmente en la ventana de Chrome Lirmi y vuelve a intentar."}
+
+        cookies_resp = await call("Network.getAllCookies")
+        cookies = cookies_resp.get("result", {}).get("cookies", [])
+
+        # Resolve userId, periodos, asignaturas, and courses cleanly
+        user_id = meta.get("userId")
+        if not user_id:
+            ls_uid = await eval_js("Object.keys(localStorage).find(k => /^user_\\d+$/.test(k))")
+            if ls_uid:
+                user_id = int(ls_uid.split("_")[1])
+
+        if not user_id:
+            return {"status": "NO_STATE", "message": "Abre Libro Clases: Calificaciones en Chrome Lirmi (que cargue la tabla) e intenta de nuevo."}
+
+        # Collect normalized asignaturas from Vue ramos/asignaturas (preferring real asignatura_id)
+        asig_map: dict[int, str] = {}
+        for a in (meta.get("asignaturas") or []):
+            aid = a.get("asignatura_id") if a.get("asignatura_id") is not None else a.get("id")
+            aname = (a.get("nombre") or a.get("asignatura") or a.get("name") or "").strip()
+            if aid is not None and aname:
+                try:
+                    asig_map[int(aid)] = aname
+                except (ValueError, TypeError):
+                    pass
+
+        periodos_map: dict[int, str] = {}
+        for p in (meta.get("periodos") or []):
+            pid = p.get("id") if p.get("id") is not None else p.get("periodo_id")
+            pname = (p.get("nombre") or p.get("name") or "").strip()
+            if pid is not None and pname:
+                try:
+                    periodos_map[int(pid)] = pname
+                except (ValueError, TypeError):
+                    pass
+
+        cursos_map: dict[int, str] = {}
+        for c in (meta.get("cursos") or []):
+            gid = c.get("grupo_id") if c.get("grupo_id") is not None else (c.get("id") if c.get("id") is not None else c.get("curso_id"))
+            cname = (c.get("nombre") or c.get("name") or "").strip()
+            if gid is not None and cname:
+                try:
+                    cursos_map[int(gid)] = cname
+                except (ValueError, TypeError):
+                    pass
+
+        sel_asig_id = meta.get("selectedAsignaturaId")
+        sel_per_id = meta.get("selectedPeriodoId")
+        for sel in (meta.get("selectOptions") or []):
+            lbl = engine.norm_name(sel.get("label") or "")
+            opts = sel.get("opts") or []
+            if not opts:
+                continue
+            sample_txt = " ".join(engine.norm_name(o.get("text") or "") for o in opts[:6])
+            if "PERIODO" in lbl or "SEMESTRE" in sample_txt or "TRIMESTRE" in sample_txt:
+                for o in opts:
+                    try:
+                        oid = int(o["value"])
+                    except (ValueError, TypeError):
+                        continue
+                    periodos_map.setdefault(oid, o["text"])
+                    if o.get("selected") and sel_per_id is None:
+                        sel_per_id = oid
+            elif "CURSO" in lbl or "BASICO" in sample_txt or "MEDIO" in sample_txt or "TRANSICION" in sample_txt:
+                for o in opts:
+                    try:
+                        oid = int(o["value"])
+                    except (ValueError, TypeError):
+                        continue
+                    cursos_map.setdefault(oid, o["text"])
+
+        asignaturas_list = [{"id": aid, "nombre": nombre} for aid, nombre in asig_map.items()]
+        periodos_list = [{"id": pid, "nombre": nombre} for pid, nombre in periodos_map.items()]
+
+        p_norm = engine.norm_name(periodo_query) if periodo_query else ""
+        periodo_id = None
+        if p_norm:
+            for p in periodos_list:
+                name = engine.norm_name(p["nombre"])
+                if p_norm in name or name in p_norm:
+                    periodo_id = p["id"]
+                    break
+        if periodo_id is None and sel_per_id is not None:
+            try:
+                periodo_id = int(sel_per_id)
+            except (ValueError, TypeError):
+                periodo_id = None
+        if periodo_id is None:
+            periodo_id = 2 if "SEGUNDO" in p_norm else 1
+
+        a_norm = engine.norm_name(asignatura_query) if asignatura_query else ""
+        asignatura_id = None
+        asignatura_name = ""
+        if a_norm:
+            for a in asignaturas_list:
+                name = engine.norm_name(a["nombre"])
+                if a_norm in name or name in a_norm:
+                    asignatura_id = a["id"]
+                    asignatura_name = a["nombre"]
+                    break
+        if asignatura_id is None and sel_asig_id is not None:
+            try:
+                asignatura_id = int(sel_asig_id)
+                asignatura_name = asig_map.get(asignatura_id, "")
+            except (ValueError, TypeError):
+                asignatura_id = None
+        if asignatura_id is None and asignaturas_list:
+            asignatura_id = asignaturas_list[0]["id"]
+            asignatura_name = asignaturas_list[0]["nombre"]
+        if asignatura_id is None:
+            return {
+                "status": "NO_STATE",
+                "message": "No se detectó ninguna asignatura en Lirmi. Abre Libro Clases: Calificaciones, selecciona tu asignatura y vuelve a intentar.",
+            }
+
+        cursos_resolved = [(cname, gid) for gid, cname in cursos_map.items()]
+        if not cursos_resolved:
+            return {
+                "status": "NO_STATE",
+                "message": "No se detectaron cursos en la pantalla actual de Lirmi. Abre Libro Clases: Calificaciones y presiona 'Detectar asignaturas'.",
+            }
+
+        return {
+            "status": "READY",
+            "user_id": int(user_id),
+            "periodo_id": int(periodo_id),
+            "asignatura_id": int(asignatura_id),
+            "asignatura_name": asignatura_name,
+            "asignaturas": asignaturas_list,
+            "periodos": periodos_list,
+            "selected_asignatura_id": int(sel_asig_id) if sel_asig_id is not None else int(asignatura_id),
+            "selected_periodo_id": int(sel_per_id) if sel_per_id is not None else int(periodo_id),
+            "cursos": cursos_resolved,
+            "cookies": cookies,
+        }
+
+
+def inspect_lirmi_options(
+    data_dir: str,
+    cdp_url: str | None = None,
+) -> dict:
+    """Inspect available subjects, periods, and courses from the user's open Chrome Lirmi session."""
+    active_cdp = _resolve_cdp_url(data_dir, preferred_url=cdp_url)
+    if not active_cdp:
+        return {
+            "status": "NO_CDP",
+            "message": "Chrome Lirmi no está abierto. Presiona 'Abrir Chrome Lirmi', inicia sesión y vuelve a detectar.",
+        }
+    info = asyncio.run(_cdp_inspect_and_cookies(active_cdp, "SEGUNDO SEMESTRE", ""))
+    if info.get("status") != "READY":
+        return info
+    return {
+        "status": "OK",
+        "asignaturas": info.get("asignaturas", []),
+        "periodos": info.get("periodos", []),
+        "cursos": [{"id": gid, "nombre": cname} for cname, gid in info.get("cursos", [])],
+        "selected_asignatura_id": info.get("selected_asignatura_id"),
+        "selected_periodo_id": info.get("selected_periodo_id"),
+        "message": f"Detectadas {len(info.get('asignaturas', []))} asignaturas y {len(info.get('cursos', []))} cursos en Lirmi.",
+    }
+
+
+def sync_all_courses_cdp(
+    data_dir: str,
+    periodo_query: str = "SEGUNDO SEMESTRE",
+    asignatura_query: str = "Inglés",
+    asignatura_id: int | None = None,
+    periodo_id: int | None = None,
+    cdp_url: str | None = None,
+) -> dict:
+    """Download all courses' official XLS exports in parallel via authenticated CDP cookies and reprocess."""
+    t0 = time.perf_counter()
+    active_cdp = _resolve_cdp_url(data_dir, preferred_url=cdp_url)
+    if not active_cdp:
+        return {
+            "status": "NO_CDP",
+            "message": "Chrome Lirmi no está abierto o no responde su conexión local. Presiona 'Abrir Chrome Lirmi', inicia sesión y vuelve a sincronizar.",
+        }
+
+    info = asyncio.run(_cdp_inspect_and_cookies(active_cdp, periodo_query, asignatura_query))
+    if info.get("status") != "READY":
+        return info
+
+    session = requests.Session()
+    for ck in info["cookies"]:
+        if "lirmi.com" in ck.get("domain", ""):
+            session.cookies.set(ck["name"], ck["value"], domain=ck["domain"], path=ck.get("path", "/"))
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome Safari/537.36",
+        "Referer": "https://libro.lirmi.com/",
+    }
+
+    sync_dir = os.path.join(data_dir, "cdp_latest_xls")
+    os.makedirs(sync_dir, exist_ok=True)
+    for old_f in Path(sync_dir).glob("*.xls"):
+        old_f.unlink(missing_ok=True)
+
+    user_id = info["user_id"]
+    resolved_periodo_id = int(periodo_id) if periodo_id is not None else info["periodo_id"]
+    resolved_asig_id = int(asignatura_id) if asignatura_id is not None else info["asignatura_id"]
+    chosen_subject_name = asignatura_query or info.get("asignatura_name") or ""
+    for a in info.get("asignaturas", []):
+        if int(a["id"]) == resolved_asig_id:
+            chosen_subject_name = a["nombre"]
+            break
+
+    def download_one(item):
+        idx, (cname, gid) = item
+        url = (
+            "https://libro.lirmi.com/docs/resumenexcel/download"
+            f"?grupoId={gid}&grupoType=cursos&asignaturaId={resolved_asig_id}"
+            f"&periodoId={resolved_periodo_id}&userId={user_id}&tipo_evaluacion_id=1"
+        )
+        r = session.get(url, headers=headers, timeout=45, allow_redirects=True)
+        if "login.lirmi.com" in r.url or b"<html" in r.content[:250].lower():
+            return ("AUTH_REQUIRED", cname, None)
+        if r.status_code != 200 or len(r.content) < 1000:
+            return ("SKIP", cname, f"HTTP {r.status_code} ({len(r.content)} bytes)")
+        out_path = os.path.join(sync_dir, f"Resumen_{idx:02d}_{gid}.xls")
+        with open(out_path, "wb") as f:
+            f.write(r.content)
+        return ("OK", cname, out_path)
+
+    results = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+        results = list(pool.map(download_one, enumerate(info["cursos"], 1)))
+
+    ok_results = [r for r in results if r[0] == "OK"]
+    skipped = [c for st, c, _ in results if st == "SKIP"]
+
+    if not ok_results and any(st == "AUTH_REQUIRED" for st, _, _ in results):
+        return {
+            "status": "AUTH_REQUIRED",
+            "message": "La sesión de Lirmi expiró. Inicia sesión manualmente en la ventana de Chrome Lirmi y reintenta.",
+        }
+
+    if not ok_results:
+        return {
+            "status": "NO_DATA",
+            "message": f"No se descargaron planillas válidas para la asignatura seleccionada (ID {resolved_asig_id}). Verifica que esa asignatura tenga calificaciones en Lirmi.",
+        }
+
+    payload = engine.reprocess_xls_folder(sync_dir, data_dir)
+    if chosen_subject_name and not payload.get("subject"):
+        payload["subject"] = chosen_subject_name
+        engine.save_dataset(data_dir, payload)
+    if payload.get("subject"):
+        engine.save_profile_config(data_dir, subject=payload["subject"])
+
+    elapsed = round(time.perf_counter() - t0, 1)
+    return {
+        "status": "OK",
+        "elapsed_sec": elapsed,
+        "downloaded": len(ok_results),
+        "skipped": skipped,
+        "subject": payload.get("subject") or chosen_subject_name,
+        "periodo": payload.get("periodo") or periodo_query,
+        "asignaturas": info.get("asignaturas", []),
+        "periodos": info.get("periodos", []),
+        "updated_at": payload.get("updated_at"),
+        "payload": payload,
+    }
