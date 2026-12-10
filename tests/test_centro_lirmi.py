@@ -380,6 +380,16 @@ class CentroLirmiTests(unittest.TestCase):
                     f"web_log={web_log.read_text(encoding='utf-8', errors='replace') if web_log.is_file() else ''}"
                 )
             self.assertEqual(h3["version"], version.APP_VERSION)
+            # Wait for apply_rollback.ps1 to finish recording ok=True before killing h3
+            rb_deadline = time.time() + 10.0
+            rb_status = None
+            while time.time() < rb_deadline:
+                rb_status = updater.get_last_update_status(self.data_dir)
+                if rb_status and rb_status.get("action") == "rollback":
+                    break
+                time.sleep(0.2)
+            self.assertIsNotNone(rb_status)
+            self.assertTrue(rb_status["ok"])
             _kill_pid(int(h3["pid"]))
             try:
                 proc.wait(timeout=5)
@@ -422,11 +432,12 @@ class CentroLirmiTests(unittest.TestCase):
             urllib.request.urlopen(req_fail, timeout=15).read()
             proc2.wait(timeout=10)
             # Swap script tries broken v1.0.2 for ~15s, detects failure, restores v1.0.0 automatically
-            deadline_st = time.time() + 30.0
+            deadline_st = time.time() + 35.0
             last_status = None
             while time.time() < deadline_st:
-                last_status = updater.get_last_update_status(self.data_dir)
-                if last_status is not None:
+                cand = updater.get_last_update_status(self.data_dir)
+                if cand is not None and cand.get("action") == "update" and cand.get("version") == "1.0.2":
+                    last_status = cand
                     break
                 time.sleep(0.3)
             hr = _wait_health(runtime_file, expected_version=version.APP_VERSION, timeout=20.0)
