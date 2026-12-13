@@ -2,6 +2,7 @@
 """PyInstaller spec for Centro Lirmi (standalone Windows onedir bundle)."""
 
 from pathlib import Path
+from PyInstaller.utils.hooks import collect_data_files
 
 ROOT = Path(SPECPATH).resolve().parent
 
@@ -11,7 +12,7 @@ datas = [
     (str(ROOT / "assets" / "logo.svg"), "assets"),
     (str(ROOT / "assets" / "templates" / "monitoreo-base.docx"), "assets/templates"),
     (str(ROOT / "server"), "server"),
-]
+] + collect_data_files("certifi")
 
 hiddenimports = [
     "app_paths",
@@ -25,6 +26,7 @@ hiddenimports = [
     "rice_engine",
     "updater",
     "version",
+    "certifi",
     "docx",
     "xlrd",
     "openpyxl",
