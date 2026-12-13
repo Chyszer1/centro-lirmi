@@ -953,8 +953,13 @@ async function applyAppUpdate() {
     showToast(sc?.message || "Actualización procesada.", sc?.ok ? "ok" : "info");
     if (sc?.restarting) {
       window.setTimeout(() => {
-        window.location.reload();
-      }, 4500);
+        try {
+          window.parent?.postMessage({ type: "centro-lirmi-close-window" }, window.location.origin);
+        } catch {}
+        try {
+          window.close();
+        } catch {}
+      }, 600);
     }
   } catch (err) {
     showToast("Error al actualizar: " + (err instanceof Error ? err.message : String(err)), "error");
@@ -977,8 +982,13 @@ async function rollbackAppUpdate() {
     showToast(sc?.message || "Rollback iniciado.", sc?.ok ? "ok" : "info");
     if (sc?.restarting) {
       window.setTimeout(() => {
-        window.location.reload();
-      }, 4500);
+        try {
+          window.parent?.postMessage({ type: "centro-lirmi-close-window" }, window.location.origin);
+        } catch {}
+        try {
+          window.close();
+        } catch {}
+      }, 600);
     }
   } catch (err) {
     showToast("Error al volver a la versión anterior: " + (err instanceof Error ? err.message : String(err)), "error");

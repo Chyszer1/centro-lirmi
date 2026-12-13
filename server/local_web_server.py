@@ -265,6 +265,12 @@ def build_host_html(token: str) -> str:
       window.addEventListener("message", async (event) => {{
         if (!frame || event.source !== frame.contentWindow || event.origin !== location.origin) return;
         const msg = event.data;
+        if (msg && typeof msg === "object" && msg.type === "centro-lirmi-close-window") {{
+          try {{ window.close(); }} catch (_e) {{}}
+          document.body.innerHTML =
+            '<div style="display:flex;align-items:center;justify-content:center;height:100vh;font-family:system-ui,sans-serif;background:#f8fafc;color:#1e293b;text-align:center;padding:24px"><div><h2 style="margin:0 0 8px">Actualizando Centro Lirmi…</h2><p style="margin:0;color:#64748b">Esta ventana se cerrará automáticamente y se abrirá la nueva versión.</p></div></div>';
+          return;
+        }}
         if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
 
         const id = msg.id;

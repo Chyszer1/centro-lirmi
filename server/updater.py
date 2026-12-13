@@ -312,6 +312,43 @@ try {{
     Copy-Tree $newDir $appDir
     Log "Copied new app into $appDir"
 
+    try {{
+        Add-Type -TypeDefinition @"
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class CentroLirmiWindowCloser {{
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+    public static int CloseMatching(string prefix) {{
+        int closed = 0;
+        EnumWindows((hWnd, lParam) => {{
+            if (!IsWindowVisible(hWnd)) return true;
+            var sb = new StringBuilder(256);
+            GetWindowText(hWnd, sb, sb.Capacity);
+            var title = sb.ToString();
+            if (!string.IsNullOrEmpty(title) && title.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) {{
+                PostMessage(hWnd, 0x0010, IntPtr.Zero, IntPtr.Zero);
+                closed++;
+            }}
+            return true;
+        }}, IntPtr.Zero);
+        return closed;
+    }}
+}}
+"@ -ErrorAction SilentlyContinue
+        $closedCount = [CentroLirmiWindowCloser]::CloseMatching('Centro Lirmi')
+        Log "Closed $closedCount previous Centro Lirmi window(s)"
+        if ($closedCount -gt 0) {{
+            Start-Sleep -Milliseconds 350
+        }}
+    }} catch {{
+        Log ("Window close skipped: " + $_.Exception.Message)
+    }}
+
     if ($launchArgs.Count -gt 0) {{
         Start-Process -FilePath $launchExe -ArgumentList $launchArgs -WorkingDirectory $appDir -WindowStyle Hidden | Out-Null
     }} else {{
