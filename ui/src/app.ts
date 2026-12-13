@@ -1911,14 +1911,32 @@ function renderPrincipalTab(d: SintesisPayload): string {
         </div>
       </section>`;
   }
-  const act = Math.max(t.act, 1);
+  const selectedCourse =
+    state.courseFilter === "ALL"
+      ? null
+      : d.courses.find((c) => String(c.idx) === state.courseFilter) || null;
+  const scopedCourses = selectedCourse ? [selectedCourse] : d.courses;
+
+  const scopedTotals = selectedCourse
+    ? {
+        act: selectedCourse.act,
+        ex: selectedCourse.ex_tot,
+        ex_pct: selectedCourse.act ? (selectedCourse.ex_tot / selectedCourse.act) * 100 : 0,
+        rinden: selectedCourse.rinden,
+        pend_exim: selectedCourse.pend_exim,
+        rojo: selectedCourse.rojo_xf,
+        missing_grades: selectedCourse.missing_grades,
+        pend_students: selectedCourse.pend_all,
+      }
+    : t;
+  const act = Math.max(scopedTotals.act, 1);
 
   // 1. Semi-Donut Gauge (Síntesis)
   const segs = [
-    { label: "Exim.", val: t.ex, color: "var(--fp-success)" },
-    { label: "Ret.", val: t.pend_exim, color: "var(--fp-yellow)" },
-    { label: "Rind.", val: Math.max(0, t.rinden - t.pend_exim - t.rojo), color: "var(--fp-blue)" },
-    { label: "Rojo", val: t.rojo, color: "var(--fp-coral)" },
+    { label: "Exim.", val: scopedTotals.ex, color: "var(--fp-success)" },
+    { label: "Ret.", val: scopedTotals.pend_exim, color: "var(--fp-yellow)" },
+    { label: "Rind.", val: Math.max(0, scopedTotals.rinden - scopedTotals.pend_exim - scopedTotals.rojo), color: "var(--fp-blue)" },
+    { label: "Rojo", val: scopedTotals.rojo, color: "var(--fp-coral)" },
   ];
   const r = 74;
   const semiLen = Math.PI * r;
@@ -1933,8 +1951,14 @@ function renderPrincipalTab(d: SintesisPayload): string {
     })
     .join("");
 
-  const genPct = d.gen.act ? (d.gen.ex / d.gen.act) * 100 : 0;
-  const piePct = d.pie.act ? (d.pie.ex / d.pie.act) * 100 : 0;
+  let genPct = d.gen.act ? (d.gen.ex / d.gen.act) * 100 : 0;
+  let piePct = d.pie.act ? (d.pie.ex / d.pie.act) * 100 : 0;
+  if (selectedCourse) {
+    const genAct = selectedCourse.students.filter((s) => !s.pie).length;
+    const pieAct = selectedCourse.students.filter((s) => s.pie).length;
+    genPct = genAct ? (selectedCourse.ex_gen / genAct) * 100 : 0;
+    piePct = pieAct ? (selectedCourse.ex_pie_tot / pieAct) * 100 : 0;
+  }
 
   // 2. Vertical Bar Chart (Bandas x̄F)
   const bandOrder = [
@@ -1943,7 +1967,8 @@ function renderPrincipalTab(d: SintesisPayload): string {
     { key: "5,0–5,9", color: "var(--fp-blue)", clickRojo: false },
     { key: "6,0–7,0", color: "var(--fp-success)", clickRojo: false },
   ];
-  const bandVals = bandOrder.map((b) => d.xf_bands?.[b.key] || 0);
+  const bandsSource = selectedCourse ? selectedCourse.bands : d.xf_bands;
+  const bandVals = bandOrder.map((b) => bandsSource?.[b.key] || 0);
   const maxBand = Math.max(1, ...bandVals);
   const histSvgBars = bandOrder
     .map((b, i) => {
@@ -1963,12 +1988,12 @@ function renderPrincipalTab(d: SintesisPayload): string {
     .join("");
 
   // 3. Dumbbell / Slope Chart (x̄1 vs x̄2 por curso)
-  const validAvgs = d.courses.flatMap((c) => [c.avg_x1, c.avg_x2].filter((v) => v > 0));
+  const validAvgs = scopedCourses.flatMap((c) => [c.avg_x1, c.avg_x2].filter((v) => v > 0));
   const minDomain = Math.max(1.0, Math.min(4.0, Math.floor((Math.min(...validAvgs, 4.0) - 0.3) * 2) / 2));
   const maxDomain = 7.0;
   const mapX = (v: number) => 66 + ((Math.max(minDomain, Math.min(maxDomain, v)) - minDomain) / (maxDomain - minDomain)) * 212;
   const rowStep = 20;
-  const dumbbellHeight = Math.max(110, d.courses.length * rowStep + 26);
+  const dumbbellHeight = Math.max(110, scopedCourses.length * rowStep + 26);
   const refLines = [4.0, 6.0]
     .filter((v) => v >= minDomain)
     .map((v) => {
@@ -1977,7 +2002,7 @@ function renderPrincipalTab(d: SintesisPayload): string {
     })
     .join("");
 
-  const dumbbellRows = d.courses
+  const dumbbellRows = scopedCourses
     .map((c, idx) => {
       const y = 16 + idx * rowStep;
       const x1 = mapX(c.avg_x1 || minDomain);
@@ -1996,7 +2021,7 @@ function renderPrincipalTab(d: SintesisPayload): string {
     .join("");
 
   // 4. Stacked Bars by Course (100% Síntesis progress)
-  const stackedCourseRows = d.courses
+  const stackedCourseRows = scopedCourses
     .map((c) => {
       const ca = Math.max(c.act, 1);
       const pEx = (c.ex_tot / ca) * 100;
@@ -2018,14 +2043,43 @@ function renderPrincipalTab(d: SintesisPayload): string {
     .join("");
 
   // 5. Pendientes Donut + Eval Bars
-  const ptc = state.pendingTracker?.counts || {
-    pendiente: t.missing_grades,
+  let ptc = state.pendingTracker?.counts || {
+    pendiente: scopedTotals.missing_grades,
     rendida: 0,
     registrada: 0,
-    active_evals: t.missing_grades,
-    affect_exim: t.pend_exim,
-    unique_students_active: t.pend_students,
+    active_evals: scopedTotals.missing_grades,
+    affect_exim: scopedTotals.pend_exim,
+    unique_students_active: scopedTotals.pend_students,
   };
+  if (selectedCourse) {
+    if (state.pendingTracker) {
+      const scRows = state.pendingTracker.rows.filter((r) => String(r.course_idx) === String(selectedCourse.idx));
+      const pendiente = scRows.filter((r) => r.status === "pendiente").length;
+      const rendida = scRows.filter((r) => r.status === "rendida").length;
+      const registrada = scRows.filter((r) => r.status === "registrada").length;
+      const affect_exim = scRows.filter((r) => r.status !== "registrada" && (r.blocked || r.sim_reaches_exim)).length;
+      const unique_students_active = new Set(
+        scRows.filter((r) => r.status !== "registrada").map((r) => r.nombre.toLowerCase()),
+      ).size;
+      ptc = {
+        pendiente,
+        rendida,
+        registrada,
+        active_evals: pendiente + rendida,
+        affect_exim,
+        unique_students_active,
+      };
+    } else {
+      ptc = {
+        pendiente: selectedCourse.missing_grades,
+        rendida: 0,
+        registrada: 0,
+        active_evals: selectedCourse.missing_grades,
+        affect_exim: selectedCourse.pend_exim,
+        unique_students_active: selectedCourse.pend_all,
+      };
+    }
+  }
   const ptTotal = Math.max(1, ptc.pendiente + ptc.rendida + ptc.registrada);
   const ptSegs = [
     { label: "Por rendir", val: ptc.pendiente, color: "var(--fp-yellow)" },
@@ -2045,7 +2099,17 @@ function renderPrincipalTab(d: SintesisPayload): string {
     })
     .join("");
 
-  const califEntries = Object.entries(d.calif_missing || {}).sort((a, b) => a[0].localeCompare(b[0]));
+  const califMissingMap: Record<string, number> = {};
+  if (selectedCourse) {
+    for (const st of selectedCourse.students) {
+      for (const m of st.missing || []) {
+        califMissingMap[m] = (califMissingMap[m] || 0) + 1;
+      }
+    }
+  } else {
+    Object.assign(califMissingMap, d.calif_missing || {});
+  }
+  const califEntries = Object.entries(califMissingMap).sort((a, b) => a[0].localeCompare(b[0]));
   const maxCalifMiss = Math.max(1, ...califEntries.map(([, v]) => v));
   const califBarsHtml = califEntries.length
     ? califEntries
@@ -2067,23 +2131,31 @@ function renderPrincipalTab(d: SintesisPayload): string {
   let monEl = 0;
   let monIn = 0;
   let monSn = 0;
-  if (mp) {
-    for (const mc of mp.courses) {
-      for (const ev of mc.evaluations) {
-        if (ev.is_summary) continue;
-        monAd += ev.counts.adecuado;
-        monEl += ev.counts.elemental;
-        monIn += ev.counts.insuficiente;
-        monSn += ev.counts.sin_nota;
-        if (!aggByEval[ev.name]) aggByEval[ev.name] = { ad: 0, el: 0, in_: 0, sn: 0, sumAvg: 0, cntAvg: 0 };
-        aggByEval[ev.name].ad += ev.counts.adecuado;
-        aggByEval[ev.name].el += ev.counts.elemental;
-        aggByEval[ev.name].in_ += ev.counts.insuficiente;
-        aggByEval[ev.name].sn += ev.counts.sin_nota;
-        if (ev.average !== null && ev.average !== undefined) {
-          aggByEval[ev.name].sumAvg += ev.average;
-          aggByEval[ev.name].cntAvg += 1;
-        }
+  const scopedMonCourses = mp
+    ? selectedCourse
+      ? mp.courses.filter(
+          (mc) =>
+            mc.key === `sync::${selectedCourse.name}` ||
+            normAscii(mc.curso) === normAscii(selectedCourse.name) ||
+            normAscii(mc.curso) === normAscii(selectedCourse.short),
+        )
+      : mp.courses
+    : [];
+  for (const mc of scopedMonCourses) {
+    for (const ev of mc.evaluations) {
+      if (ev.is_summary) continue;
+      monAd += ev.counts.adecuado;
+      monEl += ev.counts.elemental;
+      monIn += ev.counts.insuficiente;
+      monSn += ev.counts.sin_nota;
+      if (!aggByEval[ev.name]) aggByEval[ev.name] = { ad: 0, el: 0, in_: 0, sn: 0, sumAvg: 0, cntAvg: 0 };
+      aggByEval[ev.name].ad += ev.counts.adecuado;
+      aggByEval[ev.name].el += ev.counts.elemental;
+      aggByEval[ev.name].in_ += ev.counts.insuficiente;
+      aggByEval[ev.name].sn += ev.counts.sin_nota;
+      if (ev.average !== null && ev.average !== undefined) {
+        aggByEval[ev.name].sumAvg += ev.average;
+        aggByEval[ev.name].cntAvg += 1;
       }
     }
   }
@@ -2125,7 +2197,27 @@ function renderPrincipalTab(d: SintesisPayload): string {
     })
     .join("");
 
+  const monJumpKey = selectedCourse && scopedMonCourses.length ? scopedMonCourses[0].key : "";
+
   return `
+    <section class="fp-panel fp-principal-bar" aria-label="Filtro de curso en Principal">
+      <div class="fp-principal-bar-left">
+        <span class="fp-principal-bar-label">Curso</span>
+        <select id="principalCourseSelect" class="fp-select" aria-label="Filtrar Principal por curso">
+          ${renderCourseOptions(d)}
+        </select>
+        ${selectedCourse ? `<button type="button" id="btnPrincipalCourseReset" class="fp-btn fp-btn-sm">Ver todos</button>` : ""}
+      </div>
+      <div class="fp-principal-bar-right">
+        ${
+          selectedCourse
+            ? `<span class="fp-pill fp-pill-pie">${esc(selectedCourse.short)}</span>
+               <span class="fp-muted fp-num">${selectedCourse.act} activos · x̄1 ${fmtGrade(selectedCourse.avg_x1)} · x̄2 ${fmtGrade(selectedCourse.avg_x2)} · x̄F ${fmtGrade(selectedCourse.avg_xf)}</span>`
+            : `<span class="fp-muted fp-num">${d.courses.length} cursos · ${scopedTotals.act} activos</span>`
+        }
+      </div>
+    </section>
+
     <div class="fp-dash-grid">
       <section class="fp-panel fp-chart-card">
         <div class="fp-chart-head">
@@ -2136,8 +2228,8 @@ function renderPrincipalTab(d: SintesisPayload): string {
           <svg viewBox="0 0 220 120" class="fp-gauge-svg" aria-hidden="true">
             <path d="M 36 102 A ${r} ${r} 0 0 1 184 102" fill="none" stroke="var(--fp-surface-muted)" stroke-width="18" />
             ${semiArcs}
-            <text x="110" y="84" text-anchor="middle" class="fp-svg-hero">${fmtPct(t.ex_pct)}</text>
-            <text x="110" y="102" text-anchor="middle" class="fp-svg-sub">${t.ex} / ${t.act} exim.</text>
+            <text x="110" y="84" text-anchor="middle" class="fp-svg-hero">${fmtPct(scopedTotals.ex_pct)}</text>
+            <text x="110" y="102" text-anchor="middle" class="fp-svg-sub">${scopedTotals.ex} / ${scopedTotals.act} exim.</text>
           </svg>
           <div class="fp-dual-bars">
             <div class="fp-h-bar-row">
@@ -2160,7 +2252,7 @@ function renderPrincipalTab(d: SintesisPayload): string {
       <section class="fp-panel fp-chart-card">
         <div class="fp-chart-head">
           <h2 class="fp-panel-title" style="margin:0">Notas Finales x̄F</h2>
-          <button type="button" class="fp-chart-link fp-text-bad fp-num" data-go-rojos="1">${t.rojo} rojos</button>
+          <button type="button" class="fp-chart-link fp-text-bad fp-num" data-go-rojos="1">${scopedTotals.rojo} rojos</button>
         </div>
         <svg viewBox="0 0 280 148" class="fp-svg-chart" aria-label="Histograma de notas finales">
           <line x1="12" y1="108" x2="268" y2="108" class="fp-svg-axis" />
@@ -2181,8 +2273,8 @@ function renderPrincipalTab(d: SintesisPayload): string {
 
       <section class="fp-panel fp-chart-card">
         <div class="fp-chart-head">
-          <h2 class="fp-panel-title" style="margin:0">Cursos</h2>
-          <span class="fp-muted fp-num">${d.courses.length} cursos</span>
+          <h2 class="fp-panel-title" style="margin:0">${selectedCourse ? esc(selectedCourse.name) : "Cursos"}</h2>
+          <span class="fp-muted fp-num">${selectedCourse ? `${selectedCourse.act} activos` : `${d.courses.length} cursos`}</span>
         </div>
         <div class="fp-mini-bars-list">${stackedCourseRows}</div>
       </section>
@@ -2217,7 +2309,7 @@ function renderPrincipalTab(d: SintesisPayload): string {
       <section class="fp-panel fp-chart-card">
         <div class="fp-chart-head">
           <h2 class="fp-panel-title" style="margin:0">Monitoreos</h2>
-          <button type="button" class="fp-chart-link" data-go-tab="monitoreos">Plan remedial</button>
+          <button type="button" class="fp-chart-link" data-go-tab="monitoreos" ${monJumpKey ? `data-mon-key="${esc(monJumpKey)}"` : ""}>Plan remedial</button>
         </div>
         <div class="fp-split-visual">
           <div class="fp-ring-box">
@@ -2234,7 +2326,7 @@ function renderPrincipalTab(d: SintesisPayload): string {
             </div>
           </div>
           <div class="fp-bars-side">
-            <div class="fp-bars-side-head"><span class="fp-muted">Logro global</span></div>
+            <div class="fp-bars-side-head"><span class="fp-muted">${selectedCourse ? "Logro del curso" : "Logro global"}</span></div>
             <div class="fp-mini-bars-list">${monEvalRows || '<span class="fp-muted">—</span>'}</div>
           </div>
         </div>
@@ -3050,9 +3142,22 @@ function bindEvents() {
   document.querySelectorAll<HTMLElement>("[data-go-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.activeTab = (btn.dataset.goTab as typeof state.activeTab) || "principal";
+      if (btn.dataset.monKey) {
+        state.selectedMonKey = btn.dataset.monKey;
+      }
       state.openPopover = null;
       render();
     });
+  });
+
+  // Principal course filter
+  document.getElementById("principalCourseSelect")?.addEventListener("change", (e) => {
+    state.courseFilter = (e.target as HTMLSelectElement).value;
+    render();
+  });
+  document.getElementById("btnPrincipalCourseReset")?.addEventListener("click", () => {
+    state.courseFilter = "ALL";
+    render();
   });
 
   document.querySelectorAll<HTMLElement>("[data-go-rojos]").forEach((btn) => {

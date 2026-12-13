@@ -623,6 +623,29 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .fp-mon-band-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 
 /* Principal Visual Charts Bento Grid */
+.fp-principal-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  margin-bottom: 10px;
+}
+.fp-principal-bar-left,
+.fp-principal-bar-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.fp-principal-bar-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--fp-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
 .fp-dash-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
