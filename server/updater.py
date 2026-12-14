@@ -282,9 +282,11 @@ for ($i = 0; $i -lt 60; $i++) {{
 }}
 Start-Sleep -Milliseconds 500
 
-try {{
-    Add-Type -TypeDefinition @"
+if ($launchExe -notmatch 'pythonw?(\.exe)?$') {{
+    try {{
+        Add-Type -TypeDefinition @"
 using System;
+using System.Diagnostics;
 using System.Text;
 using System.Runtime.InteropServices;
 public static class CentroLirmiWindowCloser {{
@@ -292,28 +294,44 @@ public static class CentroLirmiWindowCloser {{
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
-    public static int CloseMatching(string prefix) {{
+    public static int CloseMatching() {{
         int closed = 0;
         EnumWindows((hWnd, lParam) => {{
             if (!IsWindowVisible(hWnd)) return true;
             var sb = new StringBuilder(256);
             GetWindowText(hWnd, sb, sb.Capacity);
             var title = sb.ToString();
-            if (!string.IsNullOrEmpty(title) && title.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) {{
-                PostMessage(hWnd, 0x0010, IntPtr.Zero, IntPtr.Zero);
-                closed++;
-            }}
+            if (string.IsNullOrEmpty(title)) return true;
+            bool titleMatches = title.Equals("Centro Lirmi · Ferpalette", StringComparison.OrdinalIgnoreCase)
+                || title.Equals("Centro Lirmi", StringComparison.OrdinalIgnoreCase)
+                || title.StartsWith("Centro Lirmi · Ferpalette - ", StringComparison.OrdinalIgnoreCase);
+            if (!titleMatches) return true;
+            uint pid = 0;
+            GetWindowThreadProcessId(hWnd, out pid);
+            if (pid == 0) return true;
+            try {{
+                var pname = Process.GetProcessById((int)pid).ProcessName;
+                bool isBrowser = pname.Equals("chrome", StringComparison.OrdinalIgnoreCase)
+                    || pname.Equals("msedge", StringComparison.OrdinalIgnoreCase)
+                    || pname.Equals("brave", StringComparison.OrdinalIgnoreCase)
+                    || pname.Equals("CentroLirmi", StringComparison.OrdinalIgnoreCase);
+                if (!isBrowser) return true;
+            }} catch {{ return true; }}
+            PostMessage(hWnd, 0x0010, IntPtr.Zero, IntPtr.Zero);
+            closed++;
             return true;
         }}, IntPtr.Zero);
         return closed;
     }}
 }}
 "@ -ErrorAction SilentlyContinue
-    $closedCount = [CentroLirmiWindowCloser]::CloseMatching('Centro Lirmi')
-    Log "Closed $closedCount previous Centro Lirmi window(s)"
-}} catch {{
-    Log ("Window close skipped: " + $_.Exception.Message)
+        $closedCount = [CentroLirmiWindowCloser]::CloseMatching()
+        Log "Closed $closedCount previous Centro Lirmi window(s)"
+    }} catch {{
+        Log ("Window close skipped: " + $_.Exception.Message)
+    }}
 }}
 
 function Stop-AppProcesses([string]$targetAppDir) {{
@@ -373,10 +391,27 @@ function Copy-Tree([string]$src, [string]$dst) {{
     Copy-Item -Path (Join-Path $src '*') -Destination $dst -Recurse -Force
 }}
 
+function Move-Aside([string]$targetDir) {{
+    if (-not (Test-Path -LiteralPath $targetDir)) {{ return '' }}
+    $aside = $targetDir.TrimEnd([char[]]@([char]92, [char]47)) + '.old-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {{
+        try {{
+            Move-Item -LiteralPath $targetDir -Destination $aside -Force
+            return $aside
+        }} catch {{
+            if ($attempt -eq 19) {{ throw }}
+            Stop-AppProcesses $targetDir
+            Start-Sleep -Milliseconds 350
+        }}
+    }}
+    return ''
+}}
+
 function Write-Utf8NoBom([string]$path, [string]$text) {{
     [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))
 }}
 
+$asideDir = ''
 try {{
     Stop-AppProcesses $appDir
     if (-not $isRollback) {{
@@ -385,7 +420,9 @@ try {{
         Write-Utf8NoBom (Join-Path $backupDir 'rollback_meta.json') $metaJson
         Log "Backed up previous app to $backupDir"
     }}
-    Copy-Tree $newDir $appDir
+    $asideDir = Move-Aside $appDir
+    New-Item -ItemType Directory -Path $appDir -Force | Out-Null
+    Copy-Item -Path (Join-Path $newDir '*') -Destination $appDir -Recurse -Force
     Log "Copied new app into $appDir"
 
     Launch-Detached $launchExe $launchArgs $appDir
@@ -413,6 +450,9 @@ try {{
         throw "La nueva versión no respondió a /api/health."
     }}
     Log "Health check OK"
+    if ($asideDir -and (Test-Path -LiteralPath $asideDir)) {{
+        Remove-Item -LiteralPath $asideDir -Recurse -Force -ErrorAction SilentlyContinue
+    }}
 
     $actionName = if ($isRollback) {{ 'rollback' }} else {{ 'update' }}
     $okJson = @{{
@@ -428,7 +468,14 @@ try {{
     if (-not $isRollback -and (Test-Path -LiteralPath $backupDir)) {{
         try {{
             Stop-AppProcesses $appDir
-            Copy-Tree $backupDir $appDir
+            if ($asideDir -and (Test-Path -LiteralPath $asideDir)) {{
+                if (Test-Path -LiteralPath $appDir) {{
+                    Remove-Item -LiteralPath $appDir -Recurse -Force -ErrorAction SilentlyContinue
+                }}
+                Move-Item -LiteralPath $asideDir -Destination $appDir -Force
+            }} else {{
+                Copy-Tree $backupDir $appDir
+            }}
             Launch-Detached $launchExe $launchArgs $appDir
             Log "Rollback launched"
         }} catch {{
