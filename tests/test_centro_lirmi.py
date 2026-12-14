@@ -275,6 +275,31 @@ class CentroLirmiTests(unittest.TestCase):
         self.assertTrue(by_nl[2]["pie"])
         self.assertTrue(by_nl[2]["eximido"])
 
+    def test_swap_script_quotes_spaces_and_stops_app_processes(self) -> None:
+        spaced_root = self.tmp / "Centro Lirmi Con Espacios"
+        app_dir = spaced_root / "app"
+        data_dir = spaced_root / "data"
+        app_dir.mkdir(parents=True, exist_ok=True)
+        data_dir.mkdir(parents=True, exist_ok=True)
+        script_path = self.tmp / "swap_test.ps1"
+        with mock.patch("subprocess.Popen"):
+            updater._spawn_swap_script(
+                script_path=script_path,
+                app_dir=app_dir,
+                staging_extract_dir=self.tmp / "new",
+                backup_app_dir=self.tmp / "bak",
+                status_file=self.tmp / "status.json",
+                data_dir=data_dir,
+                target_version="1.0.6",
+                old_pid=999999,
+                launch_exe=str(app_dir / "CentroLirmi.exe"),
+                launch_args=["--data-dir", str(data_dir)],
+            )
+        txt = script_path.read_text(encoding="utf-8")
+        self.assertIn("Launch-Detached", txt)
+        self.assertIn("Stop-AppProcesses", txt)
+        self.assertIn("Centro Lirmi Con Espacios\\data", txt)
+
     def test_update_sha256_rejection_and_live_update_rollback(self) -> None:
         app_dir = self.tmp / "app"
         app_dir.mkdir(parents=True, exist_ok=True)

@@ -280,40 +280,10 @@ for ($i = 0; $i -lt 60; $i++) {{
     if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}
     Start-Sleep -Milliseconds 250
 }}
-Start-Sleep -Milliseconds 800
-
-function Copy-Tree([string]$src, [string]$dst) {{
-    New-Item -ItemType Directory -Path $dst -Force | Out-Null
-    for ($attempt = 0; $attempt -lt 15; $attempt++) {{
-        try {{
-            Get-ChildItem -LiteralPath $dst -Force | ForEach-Object {{
-                Remove-Item -LiteralPath $_.FullName -Recurse -Force
-            }}
-            break
-        }} catch {{
-            if ($attempt -eq 14) {{ throw }}
-            Start-Sleep -Milliseconds 300
-        }}
-    }}
-    Copy-Item -Path (Join-Path $src '*') -Destination $dst -Recurse -Force
-}}
-
-function Write-Utf8NoBom([string]$path, [string]$text) {{
-    [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))
-}}
+Start-Sleep -Milliseconds 500
 
 try {{
-    if (-not $isRollback) {{
-        Copy-Tree $appDir $backupDir
-        $metaJson = @{{ version = '{version.APP_VERSION}'; created_at = (Get-Date).ToString('s') }} | ConvertTo-Json
-        Write-Utf8NoBom (Join-Path $backupDir 'rollback_meta.json') $metaJson
-        Log "Backed up previous app to $backupDir"
-    }}
-    Copy-Tree $newDir $appDir
-    Log "Copied new app into $appDir"
-
-    try {{
-        Add-Type -TypeDefinition @"
+    Add-Type -TypeDefinition @"
 using System;
 using System.Text;
 using System.Runtime.InteropServices;
@@ -340,20 +310,85 @@ public static class CentroLirmiWindowCloser {{
     }}
 }}
 "@ -ErrorAction SilentlyContinue
-        $closedCount = [CentroLirmiWindowCloser]::CloseMatching('Centro Lirmi')
-        Log "Closed $closedCount previous Centro Lirmi window(s)"
-        if ($closedCount -gt 0) {{
+    $closedCount = [CentroLirmiWindowCloser]::CloseMatching('Centro Lirmi')
+    Log "Closed $closedCount previous Centro Lirmi window(s)"
+}} catch {{
+    Log ("Window close skipped: " + $_.Exception.Message)
+}}
+
+function Stop-AppProcesses([string]$targetAppDir) {{
+    $normDir = $targetAppDir.TrimEnd([char[]]@([char]92, [char]47)) + [char]92
+    for ($round = 0; $round -lt 10; $round++) {{
+        $procs = @()
+        try {{
+            $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {{
+                $_.ExecutablePath -and $_.ExecutablePath.StartsWith($normDir, [StringComparison]::OrdinalIgnoreCase)
+            }})
+        }} catch {{
+            $procs = @()
+        }}
+        if ($procs.Count -eq 0) {{ return }}
+        foreach ($p in $procs) {{
+            try {{
+                Log ("Stopping lingering process pid=" + $p.ProcessId + " exe=" + $p.ExecutablePath)
+                Stop-Process -Id ([int]$p.ProcessId) -Force -ErrorAction SilentlyContinue
+            }} catch {{}}
+        }}
+        Start-Sleep -Milliseconds 400
+    }}
+}}
+
+function Launch-Detached([string]$exe, [string[]]$argsList, [string]$workDir) {{
+    $quoted = @()
+    foreach ($a in $argsList) {{
+        if ($a.IndexOfAny([char[]]@(' ', [char]9, '"')) -ge 0) {{
+            $quoted += ('"' + ($a -replace '"', '\\"') + '"')
+        }} else {{
+            $quoted += $a
+        }}
+    }}
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.Arguments = ($quoted -join ' ')
+    $psi.WorkingDirectory = $workDir
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    [System.Diagnostics.Process]::Start($psi) | Out-Null
+}}
+
+function Copy-Tree([string]$src, [string]$dst) {{
+    New-Item -ItemType Directory -Path $dst -Force | Out-Null
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {{
+        try {{
+            Get-ChildItem -LiteralPath $dst -Force | ForEach-Object {{
+                Remove-Item -LiteralPath $_.FullName -Recurse -Force
+            }}
+            break
+        }} catch {{
+            if ($attempt -eq 19) {{ throw }}
+            Stop-AppProcesses $appDir
             Start-Sleep -Milliseconds 350
         }}
-    }} catch {{
-        Log ("Window close skipped: " + $_.Exception.Message)
     }}
+    Copy-Item -Path (Join-Path $src '*') -Destination $dst -Recurse -Force
+}}
 
-    if ($launchArgs.Count -gt 0) {{
-        Start-Process -FilePath $launchExe -ArgumentList $launchArgs -WorkingDirectory $appDir -WindowStyle Hidden | Out-Null
-    }} else {{
-        Start-Process -FilePath $launchExe -WorkingDirectory $appDir -WindowStyle Hidden | Out-Null
+function Write-Utf8NoBom([string]$path, [string]$text) {{
+    [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))
+}}
+
+try {{
+    Stop-AppProcesses $appDir
+    if (-not $isRollback) {{
+        Copy-Tree $appDir $backupDir
+        $metaJson = @{{ version = '{version.APP_VERSION}'; created_at = (Get-Date).ToString('s') }} | ConvertTo-Json
+        Write-Utf8NoBom (Join-Path $backupDir 'rollback_meta.json') $metaJson
+        Log "Backed up previous app to $backupDir"
     }}
+    Copy-Tree $newDir $appDir
+    Log "Copied new app into $appDir"
+
+    Launch-Detached $launchExe $launchArgs $appDir
     Log "Launched $launchExe"
 
     $healthy = $false
@@ -392,12 +427,9 @@ public static class CentroLirmiWindowCloser {{
     Log "ERROR: $errMsg"
     if (-not $isRollback -and (Test-Path -LiteralPath $backupDir)) {{
         try {{
+            Stop-AppProcesses $appDir
             Copy-Tree $backupDir $appDir
-            if ($launchArgs.Count -gt 0) {{
-                Start-Process -FilePath $launchExe -ArgumentList $launchArgs -WorkingDirectory $appDir -WindowStyle Hidden | Out-Null
-            }} else {{
-                Start-Process -FilePath $launchExe -WorkingDirectory $appDir -WindowStyle Hidden | Out-Null
-            }}
+            Launch-Detached $launchExe $launchArgs $appDir
             Log "Rollback launched"
         }} catch {{
             Log ("Rollback error: " + $_.Exception.Message)
