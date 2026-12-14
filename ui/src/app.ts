@@ -362,6 +362,7 @@ const state = {
   riceRulesOpen: false,
   riceRulesQuery: "",
   riceLogOpen: false,
+  riceLogLimit: 40,
   selectedMonKey: "" as string,
   selectedEvalName: "" as string,
   monDrafts: {} as Record<string, Record<string, { oa_indicador: string; plan_remedial: string }>>,
@@ -758,7 +759,12 @@ async function toggleMonWithdrawn(courseKey: string, nLista: number, retirado: b
 
 async function openFileInPane(uri: string) {
   try {
-    const resp = await app.request(
+    type RawRequestFn = (
+      request: { method: string; params: Record<string, unknown> },
+      resultSchema: z.ZodType<{ isError?: boolean }>,
+    ) => Promise<{ isError?: boolean }>;
+    const rawRequest = app.request.bind(app) as unknown as RawRequestFn;
+    const resp = await rawRequest(
       {
         method: "com.google.antigravity/toggle-aux-pane",
         params: { tabType: "fileView", uri },
@@ -1093,10 +1099,13 @@ async function syncFastCdp() {
     });
     const sc = res?.structuredContent as {
       status?: string;
+      partial?: boolean;
       message?: string;
       elapsed_sec?: number;
       downloaded?: number;
+      expected?: number;
       skipped?: string[];
+      failed?: { curso: string; reason: string }[];
       pie_count?: number;
       retirados_count?: number;
       subject?: string;
@@ -1131,9 +1140,16 @@ async function syncFastCdp() {
       if (typeof sc.pie_count === "number") flagParts.push(`${sc.pie_count} PIE`);
       if (typeof sc.retirados_count === "number") flagParts.push(`${sc.retirados_count} retirados`);
       const flagNote = flagParts.length ? ` · ${flagParts.join(" · ")}` : "";
-      showToast(`Sincronizados ${sc.downloaded} cursos${skipNote} en ${sc.elapsed_sec} s${flagNote}.`, "ok");
+      const prefix = sc.partial ? "Sincronización parcial" : "Sincronizados";
+      showToast(
+        `${prefix} ${sc.downloaded} cursos${skipNote} en ${sc.elapsed_sec} s${flagNote}.`,
+        sc.partial ? "info" : "ok",
+      );
     } else {
-      showToast(sc?.message || "No se pudo sincronizar vía CDP.", sc?.status === "AUTH_REQUIRED" ? "info" : "error");
+      showToast(
+        sc?.message || "No se pudo sincronizar vía CDP.",
+        sc?.status === "AUTH_REQUIRED" ? "info" : "error",
+      );
     }
   } catch (err) {
     showToast("Error en sincronización rápida: " + (err instanceof Error ? err.message : String(err)), "error");
@@ -2611,6 +2627,7 @@ function renderRiceTab(d: SintesisPayload): string {
                  ${
                    rice.records.length
                      ? `<div class="fp-files-list">${rice.records
+                         .slice(0, state.riceLogLimit)
                          .map(
                            (rec) => `
                          <div class="fp-file-row">
@@ -2625,7 +2642,12 @@ function renderRiceTab(d: SintesisPayload): string {
                            </div>
                          </div>`,
                          )
-                         .join("")}</div>`
+                         .join("")}</div>
+                       ${
+                         rice.records.length > state.riceLogLimit
+                           ? `<button type="button" id="btnRiceShowMore" class="fp-btn fp-btn-sm">Mostrar más (${rice.records.length - state.riceLogLimit} restantes)</button>`
+                           : ""
+                       }`
                      : '<div class="fp-muted">No hay registros guardados aún. Solo se guardan si presionas "Guardar en bitácora".</div>'
                  }
                </div>`
@@ -3543,6 +3565,10 @@ function bindEvents() {
   });
   document.getElementById("btnToggleRiceLog")?.addEventListener("click", () => {
     state.riceLogOpen = !state.riceLogOpen;
+    render();
+  });
+  document.getElementById("btnRiceShowMore")?.addEventListener("click", () => {
+    state.riceLogLimit += 50;
     render();
   });
   document.getElementById("riceCourseSel")?.addEventListener("change", (e) => {

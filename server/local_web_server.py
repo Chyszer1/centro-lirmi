@@ -43,14 +43,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--port-start", type=int, default=DEFAULT_PORT_START)
     parser.add_argument("--port-end", type=int, default=DEFAULT_PORT_END)
     parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--no-browser", action="store_true")
     args, _ = parser.parse_known_args(argv)
     return args
 
 
-_ARGS = _parse_args()
-DATA_DIR = Path(_ARGS.data_dir)
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-sys.argv = [sys.argv[0], "--data-dir", str(DATA_DIR)]
+DATA_DIR = _resolve_default_data_dir()
 
 import types
 
@@ -552,7 +550,11 @@ def bind_server(state: dict[str, Any], port_start: int, port_end: int) -> Centro
 
 
 def main(argv: list[str] | None = None) -> int:
+    global DATA_DIR
     args = _parse_args(argv)
+    DATA_DIR = Path(args.data_dir)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    app_server.DATA_DIR = str(DATA_DIR)
     runtime_state_path = DATA_DIR / "centro_lirmi_runtime.json"
     log_path = DATA_DIR / "centro_lirmi_web.log"
     logger = setup_logger(log_path)

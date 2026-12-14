@@ -215,7 +215,7 @@ def save_record(data_dir: str, record: dict) -> list[dict]:
         records[idx] = item
     else:
         records.insert(0, item)
-    _save_records(data_dir, records[:100])
+    _save_records(data_dir, records)
     return load_records(data_dir)
 
 

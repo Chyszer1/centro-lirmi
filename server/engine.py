@@ -125,9 +125,48 @@ def load_dataset(data_dir):
 def save_dataset(data_dir, payload):
     os.makedirs(data_dir, exist_ok=True)
     path = os.path.join(data_dir, "latest_dataset.json")
-    with open(path, "w", encoding="utf-8") as f:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
     return path
+
+
+def _norm_subject_token(subject: str | None) -> str:
+    raw = norm_name(subject or "")
+    return raw if raw else "GENERAL"
+
+
+def make_synthesis_course_key(course_name: str, subject: str | None = None, course_key: str | None = None) -> str:
+    if course_key and str(course_key).startswith("custom::"):
+        return str(course_key)
+    cname = course_name or ""
+    if not cname and course_key and "::" in str(course_key):
+        cname = str(course_key).split("::", 1)[1]
+    return f"{_norm_subject_token(subject)}::{norm_name(cname)}"
+
+
+def resolve_synthesis_override(overrides, course_name: str, subject: str | None = None, course_key: str | None = None):
+    """Return (found: bool, value: str | None). Distinguishes missing (auto) vs '' (none) vs column."""
+    if not overrides:
+        return (False, None)
+    canon = make_synthesis_course_key(course_name, subject=subject, course_key=course_key)
+    if canon in overrides:
+        return (True, overrides[canon])
+    if course_key and course_key in overrides:
+        return (True, overrides[course_key])
+    # Unambiguous legacy fallback (only for legacy sync:: / ingles:: / bare course name)
+    subj_norm = norm_name(subject or "")
+    legacy_cands = []
+    if course_name:
+        legacy_cands.append(f"sync::{course_name}")
+        if not subj_norm or subj_norm == "INGLES" or "INGLES" in subj_norm:
+            legacy_cands.append(f"ingles::{course_name}")
+        legacy_cands.append(course_name)
+    for k in legacy_cands:
+        if k in overrides:
+            return (True, overrides[k])
+    return (False, None)
 
 
 def load_synthesis_overrides(data_dir):
@@ -144,17 +183,34 @@ def load_synthesis_overrides(data_dir):
         return {}
 
 
-def save_synthesis_override(data_dir, course_key_or_name, eval_name):
+def save_synthesis_override(data_dir, course_key_or_name, eval_name, course_name: str | None = None, subject: str | None = None):
     os.makedirs(data_dir, exist_ok=True)
     overrides = load_synthesis_overrides(data_dir)
+    raw_key = str(course_key_or_name or "")
+    cname = course_name or (raw_key.split("::", 1)[1] if raw_key.startswith(("sync::", "ingles::")) else raw_key)
+    canon = make_synthesis_course_key(cname, subject=subject, course_key=raw_key)
+
+    # Clean up unambiguous legacy keys for the same course so modules never disagree
+    stale_keys = {raw_key}
+    if not raw_key.startswith("custom::") and cname:
+        stale_keys.update({f"sync::{cname}", cname})
+        subj_norm = norm_name(subject or "")
+        if not subj_norm or subj_norm == "INGLES" or "INGLES" in subj_norm:
+            stale_keys.add(f"ingles::{cname}")
+    for sk in stale_keys:
+        if sk != canon:
+            overrides.pop(sk, None)
+
     # None -> clear override back to auto-detection; "" -> explicitly disable synthesis col; "Calif X" -> force that column
     if eval_name is None:
-        overrides.pop(course_key_or_name, None)
+        overrides.pop(canon, None)
     else:
-        overrides[course_key_or_name] = str(eval_name)
+        overrides[canon] = str(eval_name)
     path = os.path.join(data_dir, "synthesis_overrides.json")
-    with open(path, "w", encoding="utf-8") as f:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(overrides, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
     return overrides
 
 
@@ -179,20 +235,20 @@ def is_pre_synthesis_exempt(student, prev_cols, general_min=6.3, pie_min=6.0, re
     return pre_avg >= thresh
 
 
-def resolve_synthesis_col(c_data, general_min=6.3, pie_min=6.0, overrides=None):
+def resolve_synthesis_col(c_data, general_min=6.3, pie_min=6.0, overrides=None, subject=None):
     """Detect or resolve which Calif column represents the end-of-semester Synthesis exam."""
     headers = list(c_data.get("calif_headers") or [])
     if not headers:
         return None
     cname = c_data.get("course", {}).get("name") or c_data.get("curso") or ""
-    ckey = c_data.get("key") or f"ingles::{cname}"
+    ckey = c_data.get("key")
+    subj = subject if subject is not None else c_data.get("asignatura")
     overrides = overrides or {}
-    for k in (ckey, cname):
-        if k and k in overrides:
-            val = overrides[k]
-            if not val:
-                return None
-            return val if val in headers else None
+    found, val = resolve_synthesis_override(overrides, cname, subject=subj, course_key=ckey)
+    if found:
+        if not val:
+            return None
+        return val if val in headers else None
 
     if len(headers) < 4:
         return None
@@ -211,12 +267,21 @@ def resolve_synthesis_col(c_data, general_min=6.3, pie_min=6.0, overrides=None):
     return None
 
 
-def reprocess_xls_folder(xls_folder, data_dir, pie_pdf_path=None, lirmi_roster_by_file=None):
-    """Re-read Lirmi .xls exports in xls_folder while merging Lirmi roster flags (PIE/retired) and PIE PDF fallback."""
+def _find_xls_col(headers, variants):
+    norm_headers = [norm_name(h) for h in headers]
+    norm_variants = [norm_name(v) for v in variants]
+    for i, nh in enumerate(norm_headers):
+        if nh in norm_variants:
+            return i
+    return None
+
+
+def parse_xls_folder(xls_folder, data_dir=None, pie_pdf_path=None, lirmi_roster_by_file=None):
+    """Parse and validate all Lirmi .xls exports in xls_folder without modifying saved data."""
     import xlrd
     import pypdf
 
-    existing = load_dataset(data_dir)
+    existing = load_dataset(data_dir) if data_dir else {"courses": []}
     prev_by_course = {c["course"]["name"]: c for c in existing.get("courses", [])}
 
     # Optional PIE PDF matching from configured PIE folder
@@ -262,13 +327,18 @@ def reprocess_xls_folder(xls_folder, data_dir, pie_pdf_path=None, lirmi_roster_b
     next_extra_idx = len(COURSE_ORDER)
 
     parsed_courses = []
+    rejected_files = []
     date_seen = None
     subject_seen = None
     periodo_seen = None
     teacher_seen = None
     for xp in xls_files:
+        fname = os.path.basename(xp)
         wb = xlrd.open_workbook(xp, ignore_workbook_corruption=True)
         sh = wb.sheet_by_index(0)
+        if sh.nrows <= 8:
+            rejected_files.append(f"{fname} (formato incompleto: pocas filas)")
+            continue
         xls_meta = {}
         for mr in range(min(10, sh.nrows)):
             mk = str(sh.cell_value(mr, 0) or "").strip().rstrip(":").lower()
@@ -289,23 +359,31 @@ def reprocess_xls_folder(xls_folder, data_dir, pie_pdf_path=None, lirmi_roster_b
         meta_c = order_map.get(norm_c)
         if not meta_c:
             next_extra_idx += 1
-            clean_c = raw_cname.replace("º", "°").strip() or os.path.splitext(os.path.basename(xp))[0]
+            clean_c = raw_cname.replace("º", "°").strip() or os.path.splitext(fname)[0]
             meta_c = (next_extra_idx, clean_c, clean_c, 0)
         idx, std_name, short_name, gid = meta_c
         headers = [str(sh.cell_value(7, col)).strip() for col in range(sh.ncols)]
-        calif_cols = [(col, h) for col, h in enumerate(headers) if h.startswith("Calif")]
-        if "x̄1" not in headers or "x̄2" not in headers or "x̄F" not in headers:
+        calif_cols = [(col, h) for col, h in enumerate(headers) if h.lower().startswith("calif")]
+        col_x1 = _find_xls_col(headers, ["x̄1", "x1", "x 1", "prom 1", "promedio 1"])
+        col_x2 = _find_xls_col(headers, ["x̄2", "x2", "x 2", "prom 2", "promedio 2"])
+        col_xf = _find_xls_col(headers, ["x̄F", "xf", "x f", "prom final", "promedio final"])
+        missing_req = []
+        if col_x1 is None:
+            missing_req.append("x̄1")
+        if col_x2 is None:
+            missing_req.append("x̄2")
+        if col_xf is None:
+            missing_req.append("x̄F")
+        if missing_req:
+            rejected_files.append(f"{fname} (faltan columnas: {', '.join(missing_req)})")
             continue
-        col_x1 = headers.index("x̄1")
-        col_x2 = headers.index("x̄2")
-        col_xf = headers.index("x̄F")
 
         prev_c = prev_by_course.get(std_name, {})
         prev_ret_names = {norm_name(s["nombre"]) for s in prev_c.get("students", []) if s.get("retirado")}
         prev_pie_names = {norm_name(s["nombre"]) for s in prev_c.get("students", []) if s.get("pie_pdf")}
         pdf_pie = pie_names_by_course.get(idx, [])
 
-        lirmi_roster = (lirmi_roster_by_file or {}).get(os.path.basename(xp)) or []
+        lirmi_roster = (lirmi_roster_by_file or {}).get(fname) or []
         lirmi_by_name = {}
         lirmi_by_nl = {}
         for item in lirmi_roster:
@@ -375,10 +453,15 @@ def reprocess_xls_folder(xls_folder, data_dir, pie_pdf_path=None, lirmi_roster_b
             students.append(st_row)
 
         parsed_courses.append({
-            "course": {"idx": idx, "grupo_id": gid, "name": std_name, "short": short_name, "xls": os.path.basename(xp)},
+            "course": {"idx": idx, "grupo_id": gid, "name": std_name, "short": short_name, "xls": fname},
             "calif_headers": [h for _, h in calif_cols],
             "students": students,
         })
+
+    if rejected_files:
+        raise ValueError("Planilla(s) rechazada(s); se conservaron los datos vigentes: " + "; ".join(rejected_files))
+    if not parsed_courses:
+        raise ValueError("No se encontraron cursos válidos en las planillas .xls; se conservaron los datos vigentes.")
 
     parsed_courses.sort(key=lambda c: c["course"]["idx"])
     updated_at = (date_seen or datetime.now().strftime("%d-%m-%Y")).replace("/", "-")
@@ -389,6 +472,12 @@ def reprocess_xls_folder(xls_folder, data_dir, pie_pdf_path=None, lirmi_roster_b
         payload["periodo"] = periodo_seen
     if teacher_seen:
         payload["teacher_name"] = teacher_seen
+    return payload
+
+
+def reprocess_xls_folder(xls_folder, data_dir, pie_pdf_path=None, lirmi_roster_by_file=None):
+    """Validate and re-read Lirmi .xls exports in xls_folder before atomically saving dataset."""
+    payload = parse_xls_folder(xls_folder, data_dir=data_dir, pie_pdf_path=pie_pdf_path, lirmi_roster_by_file=lirmi_roster_by_file)
     save_dataset(data_dir, payload)
     return payload
 
@@ -411,7 +500,13 @@ def evaluate_dataset(payload, general_min=6.3, pie_min=6.0, red_max=4.0, require
         ret_cnt = sum(1 for s in c_data["students"] if s.get("retirado"))
         n = len(act)
         headers = list(c_data.get("calif_headers") or [])
-        syn_col = resolve_synthesis_col(c_data, general_min=general_min, pie_min=pie_min, overrides=overrides)
+        syn_col = resolve_synthesis_col(
+            c_data,
+            general_min=general_min,
+            pie_min=pie_min,
+            overrides=overrides,
+            subject=payload.get("subject"),
+        )
         prev_cols = [h for h in headers if h != syn_col] if syn_col else headers
 
         enriched = []

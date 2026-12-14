@@ -282,7 +282,13 @@ def _build_course_monitoreo(src, notes_map, general_min=6.3, pie_min=6.0, requir
     calif_headers = src["calif_headers"]
     course_notes = notes_map.get(src["key"], {})
 
-    syn_col = engine.resolve_synthesis_col(src, general_min=general_min, pie_min=pie_min, overrides=overrides)
+    syn_col = engine.resolve_synthesis_col(
+        src,
+        general_min=general_min,
+        pie_min=pie_min,
+        overrides=overrides,
+        subject=src.get("asignatura"),
+    )
     prev_cols = [h for h in calif_headers if h != syn_col] if syn_col else []
 
     evaluations = []

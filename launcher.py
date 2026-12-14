@@ -53,14 +53,14 @@ def main(argv: list[str] | None = None) -> int:
     local_web_server.DATA_DIR = data_dir
     local_web_server.app_server.DATA_DIR = str(data_dir)
 
+    no_browser = args.no_browser or os.environ.get("CENTRO_LIRMI_NO_BROWSER") == "1"
     runtime_state_path = data_dir / "centro_lirmi_runtime.json"
     existing_port = local_web_server.check_existing_instance(runtime_state_path)
     if existing_port is not None:
-        if not args.no_browser:
+        if not no_browser:
             open_app_window(f"http://127.0.0.1:{existing_port}/")
         return 0
 
-    no_browser = args.no_browser or os.environ.get("CENTRO_LIRMI_NO_BROWSER") == "1"
     if not no_browser:
         def _wait_and_open() -> None:
             for _ in range(40):

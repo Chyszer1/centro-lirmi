@@ -7,10 +7,12 @@ import concurrent.futures
 import itertools
 import json
 import os
+import shutil
 import subprocess
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 import requests
@@ -435,9 +437,8 @@ def sync_all_courses_cdp(
     }
 
     sync_dir = os.path.join(data_dir, "cdp_latest_xls")
-    os.makedirs(sync_dir, exist_ok=True)
-    for old_f in Path(sync_dir).glob("*.xls"):
-        old_f.unlink(missing_ok=True)
+    sync_tmp = os.path.join(data_dir, f"cdp_tmp_{uuid.uuid4().hex[:8]}")
+    os.makedirs(sync_tmp, exist_ok=True)
 
     user_id = info["user_id"]
     api_token = info.get("api_token") or ""
@@ -506,73 +507,112 @@ def sync_all_courses_cdp(
             f"?grupoId={gid}&grupoType=cursos&asignaturaId={resolved_asig_id}"
             f"&periodoId={resolved_periodo_id}&userId={user_id}&tipo_evaluacion_id=1"
         )
-        r = session.get(url, headers=headers, timeout=45, allow_redirects=True)
+        try:
+            r = session.get(url, headers=headers, timeout=45, allow_redirects=True)
+        except requests.RequestException as exc:
+            return ("ERROR", cname, f"Error de red ({exc})", [])
         if "login.lirmi.com" in r.url or b"<html" in r.content[:250].lower():
             return ("AUTH_REQUIRED", cname, None, [])
+        if r.status_code >= 500 or r.status_code in (401, 403, 429):
+            return ("ERROR", cname, f"HTTP {r.status_code}", [])
         if r.status_code != 200 or len(r.content) < 1000:
             return ("SKIP", cname, f"HTTP {r.status_code} ({len(r.content)} bytes)", [])
-        out_path = os.path.join(sync_dir, f"Resumen_{idx:02d}_{gid}.xls")
+        out_path = os.path.join(sync_tmp, f"Resumen_{idx:02d}_{gid}.xls")
         with open(out_path, "wb") as f:
             f.write(r.content)
         roster = _fetch_course_roster(gid)
         return ("OK", cname, out_path, roster)
 
-    results = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
-        results = list(pool.map(download_one, enumerate(info["cursos"], 1)))
+    try:
+        results = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+            results = list(pool.map(download_one, enumerate(info["cursos"], 1)))
 
-    ok_results = [r for r in results if r[0] == "OK"]
-    skipped = [c for st, c, _, _ in results if st == "SKIP"]
+        ok_results = [r for r in results if r[0] == "OK"]
+        skipped = [c for st, c, _, _ in results if st == "SKIP"]
+        errors = [(c, msg) for st, c, msg, _ in results if st == "ERROR"]
 
-    if not ok_results and any(st == "AUTH_REQUIRED" for st, _, _, _ in results):
-        return {
-            "status": "AUTH_REQUIRED",
-            "message": "La sesión de Lirmi expiró. Inicia sesión manualmente en la ventana de Chrome Lirmi y reintenta.",
+        if not ok_results and any(st == "AUTH_REQUIRED" for st, _, _, _ in results):
+            return {
+                "status": "AUTH_REQUIRED",
+                "message": "La sesión de Lirmi expiró. Inicia sesión manualmente en la ventana de Chrome Lirmi y reintenta.",
+            }
+
+        if errors:
+            failed_txt = ", ".join(f"{c} ({msg})" for c, msg in errors[:4])
+            if len(errors) > 4:
+                failed_txt += f" y {len(errors) - 4} más"
+            return {
+                "status": "PARTIAL_ERROR",
+                "downloaded": len(ok_results),
+                "failed": [{"curso": c, "reason": msg} for c, msg in errors],
+                "skipped": skipped,
+                "message": f"Sincronización incompleta: fallaron {len(errors)} curso(s) [{failed_txt}]. Se conservaron los datos anteriores sin sobrescribir.",
+            }
+
+        if not ok_results:
+            return {
+                "status": "NO_DATA",
+                "message": f"No se descargaron planillas válidas para la asignatura seleccionada (ID {resolved_asig_id}). Verifica que esa asignatura tenga calificaciones en Lirmi.",
+            }
+
+        roster_by_file = {
+            os.path.basename(out_path): roster
+            for _, _, out_path, roster in ok_results
+            if out_path and roster
         }
+        try:
+            payload = engine.parse_xls_folder(sync_tmp, data_dir=data_dir, lirmi_roster_by_file=roster_by_file)
+        except Exception as exc:
+            return {
+                "status": "INVALID_DATA",
+                "message": str(exc),
+            }
 
-    if not ok_results:
-        return {
-            "status": "NO_DATA",
-            "message": f"No se descargaron planillas válidas para la asignatura seleccionada (ID {resolved_asig_id}). Verifica que esa asignatura tenga calificaciones en Lirmi.",
-        }
-
-    roster_by_file = {
-        os.path.basename(out_path): roster
-        for _, _, out_path, roster in ok_results
-        if out_path and roster
-    }
-    payload = engine.reprocess_xls_folder(sync_dir, data_dir, lirmi_roster_by_file=roster_by_file)
-    if chosen_subject_name and not payload.get("subject"):
-        payload["subject"] = chosen_subject_name
+        if chosen_subject_name and not payload.get("subject"):
+            payload["subject"] = chosen_subject_name
         engine.save_dataset(data_dir, payload)
-    if payload.get("subject"):
-        engine.save_profile_config(data_dir, subject=payload["subject"])
+        if payload.get("subject"):
+            engine.save_profile_config(data_dir, subject=payload["subject"])
 
-    pie_count = sum(
-        1
-        for c in payload.get("courses", [])
-        for s in c.get("students", [])
-        if not s.get("retirado") and s.get("pie_pdf")
-    )
-    retirados_count = sum(
-        1
-        for c in payload.get("courses", [])
-        for s in c.get("students", [])
-        if s.get("retirado")
-    )
+        # Promote staged XLS folder atomically over cdp_latest_xls only after full validation
+        old_sync_dir = f"{sync_dir}.old_{uuid.uuid4().hex[:6]}"
+        if os.path.isdir(sync_dir):
+            os.replace(sync_dir, old_sync_dir)
+        try:
+            os.replace(sync_tmp, sync_dir)
+        finally:
+            shutil.rmtree(old_sync_dir, ignore_errors=True)
 
-    elapsed = round(time.perf_counter() - t0, 1)
-    return {
-        "status": "OK",
-        "elapsed_sec": elapsed,
-        "downloaded": len(ok_results),
-        "skipped": skipped,
-        "pie_count": pie_count,
-        "retirados_count": retirados_count,
-        "subject": payload.get("subject") or chosen_subject_name,
-        "periodo": payload.get("periodo") or periodo_query,
-        "asignaturas": info.get("asignaturas", []),
-        "periodos": info.get("periodos", []),
-        "updated_at": payload.get("updated_at"),
-        "payload": payload,
-    }
+        pie_count = sum(
+            1
+            for c in payload.get("courses", [])
+            for s in c.get("students", [])
+            if not s.get("retirado") and s.get("pie_pdf")
+        )
+        retirados_count = sum(
+            1
+            for c in payload.get("courses", [])
+            for s in c.get("students", [])
+            if s.get("retirado")
+        )
+
+        elapsed = round(time.perf_counter() - t0, 1)
+        return {
+            "status": "OK",
+            "partial": bool(skipped),
+            "elapsed_sec": elapsed,
+            "downloaded": len(ok_results),
+            "expected": len(info["cursos"]),
+            "skipped": skipped,
+            "pie_count": pie_count,
+            "retirados_count": retirados_count,
+            "subject": payload.get("subject") or chosen_subject_name,
+            "periodo": payload.get("periodo") or periodo_query,
+            "asignaturas": info.get("asignaturas", []),
+            "periodos": info.get("periodos", []),
+            "updated_at": payload.get("updated_at"),
+            "payload": payload,
+        }
+    finally:
+        shutil.rmtree(sync_tmp, ignore_errors=True)

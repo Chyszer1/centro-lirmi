@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import engine
 
 BACKUP_FORMAT = "centro-lirmi-pending-backup"
+STORE_VERSION = 2
 
 
 def _tracker_path(data_dir: str) -> str:
@@ -19,28 +20,78 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def make_record_key(course_name: str, student_name: str, eval_name: str) -> str:
-    return f"{engine.norm_name(course_name)}::{engine.norm_name(student_name)}::{engine.norm_name(eval_name)}"
+def _norm_scope_token(val: str | None, fallback: str) -> str:
+    tok = engine.norm_name(val or "")
+    return tok if tok else fallback
+
+
+def make_record_key(
+    course_name: str,
+    student_name: str,
+    eval_name: str,
+    subject: str = "",
+    periodo: str = "",
+) -> str:
+    subj_tok = _norm_scope_token(subject, "SIN_ASIGNATURA")
+    per_tok = _norm_scope_token(periodo, "SIN_PERIODO")
+    return (
+        f"{subj_tok}::{per_tok}::{engine.norm_name(course_name)}"
+        f"::{engine.norm_name(student_name)}::{engine.norm_name(eval_name)}"
+    )
+
+
+def _is_scoped_key(key: str) -> bool:
+    return len(str(key).split("::")) >= 5
+
+
+def _record_matches_scope(rec: dict, rkey: str, subj_norm: str, per_norm: str) -> bool:
+    rec_subj = rec.get("subject_norm") or (engine.norm_name(rec.get("subject") or "") if rec.get("subject") else "")
+    rec_per = rec.get("periodo_norm") or (engine.norm_name(rec.get("periodo") or "") if rec.get("periodo") else "")
+    if (not rec_subj or not rec_per) and _is_scoped_key(rkey):
+        parts = rkey.split("::")
+        rec_subj = rec_subj or parts[0]
+        rec_per = rec_per or parts[1]
+    return rec_subj == subj_norm and rec_per == per_norm
 
 
 def load_tracker_store(data_dir: str) -> dict:
     p = _tracker_path(data_dir)
     if not os.path.isfile(p):
-        return {"format": BACKUP_FORMAT, "version": 1, "records": {}}
+        return {"format": BACKUP_FORMAT, "version": STORE_VERSION, "records": {}, "legacy_records": {}}
     with open(p, encoding="utf-8") as f:
         data = json.load(f)
     if "records" not in data or not isinstance(data["records"], dict):
         data["records"] = {}
+    if "legacy_records" not in data or not isinstance(data["legacy_records"], dict):
+        data["legacy_records"] = {}
+
+    # Migrate any ambiguous legacy (unscoped v1) records aside without attaching them to any active subject
+    migrated_legacy = False
+    for k in list(data["records"].keys()):
+        rec = data["records"][k]
+        if not isinstance(rec, dict):
+            data["records"].pop(k, None)
+            continue
+        has_scope = bool(rec.get("subject") and rec.get("periodo")) or _is_scoped_key(k)
+        if not has_scope:
+            data["legacy_records"].setdefault(k, rec)
+            data["records"].pop(k, None)
+            migrated_legacy = True
+    if migrated_legacy:
+        save_tracker_store(data_dir, data)
     return data
 
 
 def save_tracker_store(data_dir: str, store: dict) -> None:
     os.makedirs(data_dir, exist_ok=True)
     store["format"] = BACKUP_FORMAT
-    store["version"] = 1
+    store["version"] = STORE_VERSION
     store["updated_at"] = _now_iso()
-    with open(_tracker_path(data_dir), "w", encoding="utf-8") as f:
+    path = _tracker_path(data_dir)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(store, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
 
 
 def _round_cl(val: float) -> float:
@@ -61,6 +112,11 @@ def reconcile_and_build_view(
     if payload is None:
         payload = engine.load_dataset(data_dir)
 
+    ctx_subject = str(eval_data.get("subject") or payload.get("subject") or "").strip()
+    ctx_periodo = str(eval_data.get("periodo") or payload.get("periodo") or "").strip()
+    ctx_subj_norm = _norm_scope_token(ctx_subject, "SIN_ASIGNATURA")
+    ctx_per_norm = _norm_scope_token(ctx_periodo, "SIN_PERIODO")
+
     p = eval_data["params"]
     general_min = float(p["general_min"])
     pie_min = float(p["pie_min"])
@@ -69,7 +125,6 @@ def reconcile_and_build_view(
     # Index active and withdrawn students from raw payload for grade lookup
     raw_by_course = {c["course"]["name"]: c for c in payload.get("courses", [])}
     seen_active_keys = set()
-    eval_course_map = {c["name"]: c for c in eval_data.get("courses", [])}
 
     # Build quick lookup of current Lirmi grades per (course, norm_name)
     student_lookup: dict[tuple[str, str], dict] = {}
@@ -88,12 +143,16 @@ def reconcile_and_build_view(
                 "student": s,
             }
             for ev_name in s.get("missing", []):
-                rkey = make_record_key(cname, s["nombre"], ev_name)
+                rkey = make_record_key(cname, s["nombre"], ev_name, subject=ctx_subject, periodo=ctx_periodo)
                 seen_active_keys.add(rkey)
                 rec = records.get(rkey)
                 if rec is None:
                     records[rkey] = {
                         "key": rkey,
+                        "subject": ctx_subject,
+                        "periodo": ctx_periodo,
+                        "subject_norm": ctx_subj_norm,
+                        "periodo_norm": ctx_per_norm,
                         "course_name": cname,
                         "course_short": c_short,
                         "course_idx": c_eval["idx"],
@@ -112,6 +171,10 @@ def reconcile_and_build_view(
                     changed = True
                 else:
                     # Refresh metadata; if previously marked registrada but now empty again in Lirmi, revert to pendiente
+                    rec["subject"] = ctx_subject
+                    rec["periodo"] = ctx_periodo
+                    rec["subject_norm"] = ctx_subj_norm
+                    rec["periodo_norm"] = ctx_per_norm
                     rec["n_lista"] = s["n_lista"]
                     rec["nombre"] = s["nombre"]
                     rec["pie"] = bool(s["pie"])
@@ -125,9 +188,11 @@ def reconcile_and_build_view(
                         rec["updated_at"] = now_iso
                         changed = True
 
-    # Check existing records that are no longer in missing[] (either graded in Lirmi or withdrawn)
+    # Check existing records in THIS subject/periodo that are no longer in missing[] (graded or withdrawn)
     for rkey, rec in list(records.items()):
         if rkey in seen_active_keys:
+            continue
+        if not _record_matches_scope(rec, rkey, ctx_subj_norm, ctx_per_norm):
             continue
         cname = rec.get("course_name", "")
         sn = engine.norm_name(rec.get("nombre", ""))
@@ -165,12 +230,14 @@ def reconcile_and_build_view(
     if changed:
         save_tracker_store(data_dir, store)
 
-    # Enrich every non-withdrawn record with registered grades & simulated averages
+    # Enrich every non-withdrawn record in THIS subject/periodo with registered grades & simulated averages
     rows = []
     unique_pending_students = set()
     cnt_pendiente = cnt_rendida = cnt_registrada = cnt_affect_exim = 0
 
     for rkey, rec in records.items():
+        if not _record_matches_scope(rec, rkey, ctx_subj_norm, ctx_per_norm):
+            continue
         if rec.get("withdrawn") or rec.get("exempted"):
             continue
         cname = rec.get("course_name", "")
@@ -182,11 +249,11 @@ def reconcile_and_build_view(
         headers = ctx["calif_headers"]
         reg_parts = [f"{h.replace('Calif ', 'N')}: {engine.fmt_grade(s['grades'].get(h))}" for h in headers if s["grades"].get(h) is not None]
 
-        # Build simulated grades using all tentative_grade entries for this student
+        # Build simulated grades using all tentative_grade entries for this student in the same subject/periodo
         sim_grades = dict(s["grades"])
         for h in headers:
             if sim_grades.get(h) is None:
-                other_key = make_record_key(cname, s["nombre"], h)
+                other_key = make_record_key(cname, s["nombre"], h, subject=ctx_subject, periodo=ctx_periodo)
                 other_rec = records.get(other_key)
                 if other_rec and other_rec.get("status") == "rendida" and other_rec.get("tentative_grade") is not None:
                     sim_grades[h] = float(other_rec["tentative_grade"])
@@ -253,7 +320,10 @@ def reconcile_and_build_view(
             "registrada": cnt_registrada,
             "active_evals": cnt_pendiente + cnt_rendida,
             "affect_exim": cnt_affect_exim,
+            "legacy_unscoped_count": len(store.get("legacy_records", {})),
         },
+        "subject": ctx_subject,
+        "periodo": ctx_periodo,
         "rows": rows,
     }
 
@@ -294,10 +364,17 @@ def export_backup_payload(data_dir: str) -> dict:
     store = load_tracker_store(data_dir)
     return {
         "format": BACKUP_FORMAT,
-        "version": 1,
+        "version": STORE_VERSION,
         "exported_at": _now_iso(),
         "records": store.get("records", {}),
+        "legacy_records": store.get("legacy_records", {}),
     }
+
+
+def _merge_record_dict(dest: dict, key: str, inc_rec: dict) -> None:
+    existing = dest.get(key)
+    if not existing or str(inc_rec.get("updated_at", "")) >= str(existing.get("updated_at", "")):
+        dest[key] = inc_rec
 
 
 def import_backup_payload(data_dir: str, raw_json_text: str, merge: bool = True) -> dict:
@@ -306,19 +383,41 @@ def import_backup_payload(data_dir: str, raw_json_text: str, merge: bool = True)
         raise ValueError("El archivo JSON no corresponde a un respaldo válido de Notas Pendientes de Centro Lirmi.")
 
     store = load_tracker_store(data_dir)
+    inc_records = incoming.get("records") or {}
+    inc_legacy = incoming.get("legacy_records") if isinstance(incoming.get("legacy_records"), dict) else {}
+
     if not merge:
-        store["records"] = incoming["records"]
-    else:
-        cur = store["records"]
-        for k, inc_rec in incoming["records"].items():
-            if not isinstance(inc_rec, dict):
-                continue
-            existing = cur.get(k)
-            if not existing:
-                cur[k] = inc_rec
-            else:
-                # Keep whichever record has the newer ISO timestamp
-                if str(inc_rec.get("updated_at", "")) >= str(existing.get("updated_at", "")):
-                    cur[k] = inc_rec
+        store["records"] = {}
+        store["legacy_records"] = {}
+
+    cur = store["records"]
+    cur_legacy = store["legacy_records"]
+
+    for k, inc_rec in inc_records.items():
+        if not isinstance(inc_rec, dict):
+            continue
+        has_scope = bool(inc_rec.get("subject") and inc_rec.get("periodo")) or _is_scoped_key(k)
+        if not has_scope:
+            _merge_record_dict(cur_legacy, k, inc_rec)
+            continue
+        subj = inc_rec.get("subject") or k.split("::")[0]
+        per = inc_rec.get("periodo") or k.split("::")[1]
+        canon_key = (
+            make_record_key(
+                inc_rec.get("course_name", ""),
+                inc_rec.get("nombre", ""),
+                inc_rec.get("eval_name", ""),
+                subject=subj,
+                periodo=per,
+            )
+            if (inc_rec.get("course_name") and inc_rec.get("nombre") and inc_rec.get("eval_name"))
+            else k
+        )
+        _merge_record_dict(cur, canon_key, inc_rec)
+
+    for lk, lrec in inc_legacy.items():
+        if isinstance(lrec, dict):
+            _merge_record_dict(cur_legacy, lk, lrec)
+
     save_tracker_store(data_dir, store)
     return store

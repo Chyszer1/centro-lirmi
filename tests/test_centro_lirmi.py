@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import http.server
 import json
 import os
 import shutil
+import socket
 import socketserver
 import subprocess
 import sys
@@ -21,15 +23,22 @@ from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SERVER_DIR = REPO_ROOT / "server"
-if str(SERVER_DIR) not in sys.path:
-    sys.path.insert(0, str(SERVER_DIR))
+sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(SERVER_DIR))
 
 import app_paths  # noqa: E402
 import desktop_settings  # noqa: E402
 import engine  # noqa: E402
+import launcher  # noqa: E402
+import lirmi_cdp_sync  # noqa: E402
+import local_web_server  # noqa: E402
 import monitoreo_engine  # noqa: E402
+import pending_tracker  # noqa: E402
+import rice_engine  # noqa: E402
 import updater  # noqa: E402
 import version  # noqa: E402
+
+app_server = local_web_server.app_server
 
 
 class _QuietHandler(http.server.SimpleHTTPRequestHandler):
@@ -79,6 +88,29 @@ def _kill_pid(pid: int) -> None:
         return
     if os.name == "nt":
         subprocess.run(["taskkill", "/PID", str(pid), "/F", "/T"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def _is_pid_running(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == STILL_ACTIVE
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
 
 
 class CentroLirmiTests(unittest.TestCase):
@@ -468,8 +500,7 @@ class CentroLirmiTests(unittest.TestCase):
             old_pid_2 = int(h2["pid"])
             deadline_exit = time.time() + 10.0
             while time.time() < deadline_exit:
-                chk = subprocess.run(["tasklist", "/FI", f"PID eq {old_pid_2}"], capture_output=True, text=True)
-                if str(old_pid_2) not in chk.stdout:
+                if not _is_pid_running(old_pid_2):
                     break
                 time.sleep(0.2)
             try:
@@ -558,6 +589,379 @@ class CentroLirmiTests(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_cdp_partial_sync_failure_preserves_previous_data(self) -> None:
+        prev_payload = {
+            "updated_at": "10-12-2026",
+            "subject": "Inglés",
+            "periodo": "SEGUNDO SEMESTRE - 2026",
+            "courses": [
+                {"course": {"idx": 1, "grupo_id": 101, "name": "3° Básico A", "short": "3° Básico", "xls": "Resumen_01_101.xls"}, "calif_headers": ["Calif 1"], "students": []},
+                {"course": {"idx": 2, "grupo_id": 102, "name": "4° Básico A", "short": "4° Básico", "xls": "Resumen_02_102.xls"}, "calif_headers": ["Calif 1"], "students": []},
+            ],
+        }
+        engine.save_dataset(str(self.data_dir), prev_payload)
+        sync_dir = self.data_dir / "cdp_latest_xls"
+        sync_dir.mkdir(parents=True, exist_ok=True)
+        (sync_dir / "Resumen_01_101.xls").write_bytes(b"OLD_A" * 300)
+        (sync_dir / "Resumen_02_102.xls").write_bytes(b"OLD_B" * 300)
+
+        fake_info = {
+            "status": "READY",
+            "user_id": 1,
+            "periodo_id": 2,
+            "asignatura_id": 5,
+            "asignatura_name": "Inglés",
+            "asignaturas": [{"id": 5, "nombre": "Inglés"}],
+            "periodos": [{"id": 2, "nombre": "SEGUNDO SEMESTRE"}],
+            "cursos": [("3° Básico A", 101), ("4° Básico A", 102)],
+            "cookies": [],
+            "api_token": "",
+            "csrf_token": "",
+        }
+
+        class _Resp:
+            def __init__(self, status_code: int, content: bytes, url: str = "https://libro.lirmi.com/ok"):
+                self.status_code = status_code
+                self.content = content
+                self.url = url
+
+        def fake_get_partial(url, **_kwargs):
+            if "grupoId=102" in url:
+                return _Resp(503, b"Service Unavailable")
+            return _Resp(200, b"NEW_A" * 300)
+
+        def _fake_run(coro):
+            coro.close()
+            return fake_info
+
+        with (
+            mock.patch.object(lirmi_cdp_sync, "_resolve_cdp_url", return_value="http://127.0.0.1:9333"),
+            mock.patch.object(lirmi_cdp_sync.asyncio, "run", side_effect=_fake_run),
+            mock.patch.object(lirmi_cdp_sync.requests.Session, "get", side_effect=fake_get_partial),
+        ):
+            res = lirmi_cdp_sync.sync_all_courses_cdp(str(self.data_dir))
+
+        self.assertEqual(res["status"], "PARTIAL_ERROR")
+        self.assertEqual(len(res["failed"]), 1)
+        self.assertEqual(res["failed"][0]["curso"], "4° Básico A")
+        after_ds = engine.load_dataset(str(self.data_dir))
+        self.assertEqual([c["course"]["name"] for c in after_ds["courses"]], ["3° Básico A", "4° Básico A"])
+        self.assertTrue((sync_dir / "Resumen_01_101.xls").read_bytes().startswith(b"OLD_A"))
+        self.assertTrue((sync_dir / "Resumen_02_102.xls").read_bytes().startswith(b"OLD_B"))
+
+        # Retry succeeds when both return 200 and valid parsed data
+        rows_by_gid = {
+            "101": [
+                ["Asignatura", "Inglés"], ["Profesor", "Docente"], ["Curso", "3° Básico A"],
+                ["Periodo", "SEGUNDO SEMESTRE - 2026"], ["", ""], ["Fecha", "14/12/2026"], ["", ""],
+                ["N°", "Estudiante", "Calif 1", "x̄1", "x̄2", "x̄F"],
+                [1, "ESTUDIANTE A", "6.5", "6.2", "6.5", "6.4"],
+            ],
+            "102": [
+                ["Asignatura", "Inglés"], ["Profesor", "Docente"], ["Curso", "4° Básico A"],
+                ["Periodo", "SEGUNDO SEMESTRE - 2026"], ["", ""], ["Fecha", "14/12/2026"], ["", ""],
+                ["N°", "Estudiante", "Calif 1", "x̄1", "x̄2", "x̄F"],
+                [1, "ESTUDIANTE B", "6.7", "6.3", "6.7", "6.5"],
+            ],
+        }
+
+        def fake_open(path, **_kwargs):
+            gid = "101" if "101" in path else "102"
+            rlist = rows_by_gid[gid]
+
+            class _Sh:
+                nrows = len(rlist)
+                ncols = len(rlist[7])
+
+                def cell_value(self, r, c):
+                    return rlist[r][c] if c < len(rlist[r]) else ""
+
+            class _Wb:
+                def sheet_by_index(self, _i):
+                    return _Sh()
+
+            return _Wb()
+
+        with (
+            mock.patch.object(lirmi_cdp_sync, "_resolve_cdp_url", return_value="http://127.0.0.1:9333"),
+            mock.patch.object(lirmi_cdp_sync.asyncio, "run", side_effect=_fake_run),
+            mock.patch.object(lirmi_cdp_sync.requests.Session, "get", return_value=_Resp(200, b"NEW_OK" * 300)),
+            mock.patch("xlrd.open_workbook", side_effect=fake_open),
+        ):
+            res_ok = lirmi_cdp_sync.sync_all_courses_cdp(str(self.data_dir))
+
+        self.assertEqual(res_ok["status"], "OK")
+        self.assertFalse(res_ok["partial"])
+        self.assertEqual(len(engine.load_dataset(str(self.data_dir))["courses"]), 2)
+
+    def test_xls_header_variants_and_rejection_preserves_existing(self) -> None:
+        xls_dir = self.tmp / "xls_variants"
+        xls_dir.mkdir(parents=True, exist_ok=True)
+        (xls_dir / "Resumen_01.xls").write_bytes(b"ok")
+
+        rows_variant = [
+            ["Asignatura", "Inglés"], ["Profesor", "Docente"], ["Curso", "5° Básico A"],
+            ["Periodo", "SEGUNDO SEMESTRE - 2026"], ["", ""], ["Fecha", "14/12/2026"], ["", ""],
+            ["N°", "Estudiante", "Calif 1", "x1", "x2", "xf"],
+            [1, "ESTUDIANTE VARIANTE", "6.4", "6.0", "6.4", "6.2"],
+        ]
+
+        class _ShVar:
+            nrows = len(rows_variant)
+            ncols = len(rows_variant[7])
+
+            def cell_value(self, r, c):
+                return rows_variant[r][c] if c < len(rows_variant[r]) else ""
+
+        class _WbVar:
+            def sheet_by_index(self, _i):
+                return _ShVar()
+
+        with mock.patch("xlrd.open_workbook", return_value=_WbVar()):
+            pl = engine.reprocess_xls_folder(str(xls_dir), str(self.data_dir))
+
+        self.assertEqual(len(pl["courses"]), 1)
+        self.assertEqual(pl["courses"][0]["course"]["name"], "5° Básico A")
+        ds_file = self.data_dir / "latest_dataset.json"
+        original_bytes = ds_file.read_bytes()
+
+        # Now try an invalid XLS batch (missing x̄F) and ensure latest_dataset.json stays identical
+        rows_bad = [
+            ["Asignatura", "Inglés"], ["Profesor", "Docente"], ["Curso", "5° Básico A"],
+            ["Periodo", "SEGUNDO SEMESTRE - 2026"], ["", ""], ["Fecha", "14/12/2026"], ["", ""],
+            ["N°", "Estudiante", "Calif 1", "x1", "x2"],
+            [1, "ESTUDIANTE BAD", "6.4", "6.0", "6.4"],
+        ]
+
+        class _ShBad:
+            nrows = len(rows_bad)
+            ncols = len(rows_bad[7])
+
+            def cell_value(self, r, c):
+                return rows_bad[r][c] if c < len(rows_bad[r]) else ""
+
+        class _WbBad:
+            def sheet_by_index(self, _i):
+                return _ShBad()
+
+        with mock.patch("xlrd.open_workbook", return_value=_WbBad()):
+            with self.assertRaises(ValueError) as ctx:
+                engine.reprocess_xls_folder(str(xls_dir), str(self.data_dir))
+        self.assertIn("Resumen_01.xls", str(ctx.exception))
+        self.assertIn("x̄F", str(ctx.exception))
+        self.assertEqual(ds_file.read_bytes(), original_bytes)
+
+    def test_pending_tracker_isolates_by_subject_period_and_preserves_legacy(self) -> None:
+        def make_payload(subject: str, periodo: str) -> dict:
+            return {
+                "updated_at": "14-12-2026",
+                "subject": subject,
+                "periodo": periodo,
+                "courses": [
+                    {
+                        "course": {"idx": 1, "grupo_id": 1, "name": "6° Básico A", "short": "6° Básico", "xls": "x.xls"},
+                        "calif_headers": ["Calif 1", "Calif 2"],
+                        "students": [
+                            {
+                                "n_lista": 1,
+                                "nombre": "ESTUDIANTE PRUEBA UNO",
+                                "x1": 6.0,
+                                "grades": {"Calif 1": 6.2, "Calif 2": None},
+                                "missing": ["Calif 2"],
+                                "x2": 6.2,
+                                "xf": 6.1,
+                                "retirado": False,
+                                "pie_dom": False,
+                                "pie_pdf": False,
+                            }
+                        ],
+                    }
+                ],
+            }
+
+        p_ing = make_payload("Inglés", "SEGUNDO SEMESTRE - 2026")
+        ev_ing = engine.evaluate_dataset(p_ing, data_dir=str(self.data_dir))
+        pt_ing = pending_tracker.reconcile_and_build_view(str(self.data_dir), ev_ing, p_ing)
+        self.assertEqual(len(pt_ing["rows"]), 1)
+        ing_key = pt_ing["rows"][0]["key"]
+        pending_tracker.update_record(str(self.data_dir), ing_key, "rendida", tentative_grade=5.7, notes="Rindió en sala PIE")
+
+        # Switch to Matemática in 1° Semestre (same course, student, Calif 2) -> must NOT leak Inglés state
+        p_mat = make_payload("Matemática", "PRIMER SEMESTRE - 2026")
+        ev_mat = engine.evaluate_dataset(p_mat, data_dir=str(self.data_dir))
+        pt_mat = pending_tracker.reconcile_and_build_view(str(self.data_dir), ev_mat, p_mat)
+        self.assertEqual(len(pt_mat["rows"]), 1)
+        self.assertEqual(pt_mat["rows"][0]["status"], "pendiente")
+        self.assertIsNone(pt_mat["rows"][0]["tentative_grade"])
+        self.assertEqual(pt_mat["rows"][0]["notes"], "")
+
+        # Switch back to Inglés 2° Semestre -> original values restored
+        pt_ing_back = pending_tracker.reconcile_and_build_view(str(self.data_dir), ev_ing, p_ing)
+        self.assertEqual(pt_ing_back["rows"][0]["status"], "rendida")
+        self.assertEqual(pt_ing_back["rows"][0]["tentative_grade"], 5.7)
+        self.assertEqual(pt_ing_back["rows"][0]["notes"], "Rindió en sala PIE")
+
+        # Import legacy v1 backup with 3-part unscoped key -> kept in legacy_records, never mixed into Matemática
+        v1_backup = json.dumps({
+            "format": pending_tracker.BACKUP_FORMAT,
+            "version": 1,
+            "records": {
+                "6 BASICO A::ESTUDIANTE PRUEBA UNO::CALIF 2": {
+                    "course_name": "6° Básico A",
+                    "nombre": "ESTUDIANTE PRUEBA UNO",
+                    "eval_name": "Calif 2",
+                    "status": "rendida",
+                    "tentative_grade": 6.9,
+                    "notes": "Respaldo antiguo",
+                    "updated_at": "2026-11-01T10:00:00+00:00",
+                }
+            },
+        })
+        store_after = pending_tracker.import_backup_payload(str(self.data_dir), v1_backup, merge=True)
+        self.assertIn("6 BASICO A::ESTUDIANTE PRUEBA UNO::CALIF 2", store_after["legacy_records"])
+        pt_mat_after = pending_tracker.reconcile_and_build_view(str(self.data_dir), ev_mat, p_mat)
+        self.assertEqual(pt_mat_after["rows"][0]["status"], "pendiente")
+        self.assertEqual(pt_mat_after["counts"]["legacy_unscoped_count"], 1)
+
+    def test_synthesis_toggle_syncs_across_monitoreos_sintesis_and_pending(self) -> None:
+        payload = {
+            "updated_at": "14-12-2026",
+            "subject": "Inglés",
+            "periodo": "SEGUNDO SEMESTRE - 2026",
+            "courses": [
+                {
+                    "course": {"idx": 1, "grupo_id": 10, "name": "4° Básico A", "short": "4° Básico", "xls": "4b.xls"},
+                    "calif_headers": ["Calif 1", "Calif 2"],
+                    "students": [
+                        {
+                            "n_lista": 1,
+                            "nombre": "ESTUDIANTE EXIMIDO",
+                            "x1": 6.5,
+                            "grades": {"Calif 1": 6.6, "Calif 2": None},
+                            "missing": ["Calif 2"],
+                            "x2": 6.6,
+                            "xf": 6.6,
+                            "retirado": False,
+                            "pie_dom": False,
+                            "pie_pdf": False,
+                        }
+                    ],
+                }
+            ],
+        }
+        engine.save_dataset(str(self.data_dir), payload)
+        toggle_fn = local_web_server.TOOL_REGISTRY["toggle_monitoreo_synthesis"]
+        with mock.patch.object(app_server, "DATA_DIR", str(self.data_dir)):
+            res_on = toggle_fn(
+                course_key="sync::4° Básico A",
+                eval_name="Calif 2",
+                is_synthesis=True,
+                out_dir=str(self.tmp / "out_syn"),
+            ).structuredContent
+            self.assertEqual(res_on["sintesis"]["totals"]["ex"], 1)
+            self.assertEqual(res_on["sintesis"]["courses"][0]["synthesis_col"], "Calif 2")
+            mon_ev = next(e for e in res_on["monitoreos"]["courses"][0]["evaluations"] if e["name"] == "Calif 2")
+            self.assertTrue(mon_ev["is_synthesis"])
+            self.assertEqual(mon_ev["exempted_count"], 1)
+            # Pending tracker must NOT charge synthesis to the exempted student
+            self.assertEqual(res_on["pending_tracker"]["counts"]["active_evals"], 0)
+
+            res_off = toggle_fn(
+                course_key="sync::4° Básico A",
+                eval_name="Calif 2",
+                is_synthesis=False,
+                out_dir=str(self.tmp / "out_syn"),
+            ).structuredContent
+            self.assertEqual(res_off["sintesis"]["totals"]["ex"], 0)
+            self.assertIsNone(res_off["sintesis"]["courses"][0]["synthesis_col"])
+            mon_ev_off = next(e for e in res_off["monitoreos"]["courses"][0]["evaluations"] if e["name"] == "Calif 2")
+            self.assertFalse(mon_ev_off["is_synthesis"])
+            self.assertEqual(res_off["pending_tracker"]["counts"]["active_evals"], 1)
+
+    def test_rice_preserves_more_than_100_records(self) -> None:
+        for i in range(1, 102):
+            rice_engine.save_record(
+                str(self.data_dir),
+                {
+                    "id": f"rec-{i:03d}",
+                    "category": "leve",
+                    "course": "6° Básico A",
+                    "student_label": f"Estudiante {i}",
+                    "causal_label": "Causal prueba",
+                    "date": "14-12-2026",
+                    "place": "Sala",
+                    "text": f"Registro ficticio número {i}",
+                    "status": "Borrador",
+                },
+            )
+        loaded = rice_engine.load_records(str(self.data_dir))
+        self.assertEqual(len(loaded), 101)
+        by_id = {r["id"]: r for r in loaded}
+        self.assertEqual(set(by_id.keys()), {f"rec-{i:03d}" for i in range(1, 102)})
+        self.assertEqual(by_id["rec-001"]["text"], "Registro ficticio número 1")
+
+        # Edit the 101st record and verify all 101 remain intact
+        rice_engine.save_record(
+            str(self.data_dir),
+            {
+                "id": "rec-101",
+                "category": "leve",
+                "course": "6° Básico A",
+                "student_label": "Estudiante 101",
+                "causal_label": "Causal prueba",
+                "date": "14-12-2026",
+                "place": "Patio",
+                "text": "Registro 101 editado",
+                "status": "Publicado",
+            },
+        )
+        loaded2 = rice_engine.load_records(str(self.data_dir))
+        self.assertEqual(len(loaded2), 101)
+        by_id2 = {r["id"]: r for r in loaded2}
+        self.assertEqual(by_id2["rec-101"]["text"], "Registro 101 editado")
+        self.assertEqual(by_id2["rec-001"]["text"], "Registro ficticio número 1")
+
+    def test_launcher_respects_port_and_no_browser(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            free_port = s.getsockname()[1]
+
+        cli_data = self.tmp / "cli_data"
+        cli_data.mkdir(parents=True, exist_ok=True)
+        env = os.environ.copy()
+        env.pop("CENTRO_LIRMI_NO_BROWSER", None)
+        proc = subprocess.Popen(
+            [sys.executable, str(REPO_ROOT / "launcher.py"), "--data-dir", str(cli_data), "--port", str(free_port), "--no-browser"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            rt_file = cli_data / "centro_lirmi_runtime.json"
+            hb = _wait_health(rt_file, expected_version=version.APP_VERSION, timeout=15.0)
+            self.assertEqual(int(hb["port"]), free_port)
+
+            # Second invocation with --no-browser should detect existing instance, exit 0, and NEVER open a browser
+            with mock.patch.object(launcher, "open_app_window") as mock_open:
+                rc = launcher.main(["--data-dir", str(cli_data), "--port", str(free_port), "--no-browser"])
+            self.assertEqual(rc, 0)
+            mock_open.assert_not_called()
+
+            second = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "launcher.py"), "--data-dir", str(cli_data), "--port", str(free_port), "--no-browser"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(second.returncode, 0)
+        finally:
+            _kill_pid(proc.pid)
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

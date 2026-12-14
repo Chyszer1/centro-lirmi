@@ -249,8 +249,22 @@ def toggle_monitoreo_synthesis(
     out_dir: str | None = None,
 ) -> CallToolResult:
     resolved_out = (out_dir or "").strip() or _default_sintesis_out()
-    engine.save_synthesis_override(DATA_DIR, course_key, eval_name if is_synthesis else "")
     payload = engine.load_dataset(DATA_DIR)
+    target_cname = course_key.split("::", 1)[1] if "::" in course_key else course_key
+    target_subject = payload.get("subject")
+    if course_key.startswith("custom::"):
+        for csrc in monitoreo_engine.load_custom_sources(DATA_DIR):
+            if csrc.get("key") == course_key:
+                target_cname = csrc.get("curso") or target_cname
+                target_subject = csrc.get("asignatura") or target_subject
+                break
+    engine.save_synthesis_override(
+        DATA_DIR,
+        course_key,
+        eval_name if is_synthesis else "",
+        course_name=target_cname,
+        subject=target_subject,
+    )
     ev = engine.evaluate_dataset(payload, general_min=general_min, pie_min=pie_min, red_max=red_max, require_complete=require_complete, data_dir=DATA_DIR)
     ev["out_dir"] = resolved_out
     ev["existing_files"] = _list_existing_outputs(resolved_out)
@@ -337,9 +351,12 @@ def sync_lirmi_fast_cdp(
         content=[TextContent(type="text", text=f"Sincronizados {res['downloaded']} cursos en {res['elapsed_sec']}s.")],
         structuredContent={
             "status": "OK",
+            "partial": bool(res.get("partial")),
             "elapsed_sec": res["elapsed_sec"],
             "downloaded": res["downloaded"],
+            "expected": res.get("expected", res["downloaded"]),
             "skipped": res.get("skipped", []),
+            "failed": res.get("failed", []),
             "pie_count": res.get("pie_count", 0),
             "retirados_count": res.get("retirados_count", 0),
             "subject": res.get("subject", ""),
