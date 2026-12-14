@@ -353,7 +353,7 @@ class CentroLirmiTests(unittest.TestCase):
             manifest_file.write_text(
                 json.dumps(
                     {
-                        "tag_name": "v1.0.9",
+                        "tag_name": "v1.9.0",
                         "assets": [
                             {
                                 "name": zip_bad_hash.name,

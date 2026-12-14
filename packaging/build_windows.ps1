@@ -46,6 +46,9 @@ if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed." }
 
 $DistDir = Join-Path $RepoRoot "dist"
 $AppBundle = Join-Path $DistDir "CentroLirmi"
+$LegacyAssetsDir = Join-Path $AppBundle "assets"
+New-Item -ItemType Directory -Path $LegacyAssetsDir -Force | Out-Null
+Copy-Item (Join-Path $RepoRoot "assets\centro_lirmi.ico") (Join-Path $LegacyAssetsDir "centro_lirmi.ico") -Force
 $ZipName = "centro-lirmi-win64-app-v$Version.zip"
 $ZipPath = Join-Path $DistDir $ZipName
 if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }

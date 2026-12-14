@@ -282,7 +282,7 @@ for ($i = 0; $i -lt 60; $i++) {{
 }}
 Start-Sleep -Milliseconds 500
 
-if ($launchExe -notmatch 'pythonw?(\.exe)?$') {{
+if ($launchExe -notmatch 'pythonw?(\\.exe)?$') {{
     try {{
         Add-Type -TypeDefinition @"
 using System;
@@ -424,6 +424,28 @@ try {{
     New-Item -ItemType Directory -Path $appDir -Force | Out-Null
     Copy-Item -Path (Join-Path $newDir '*') -Destination $appDir -Recurse -Force
     Log "Copied new app into $appDir"
+
+    if ($launchExe -notmatch 'pythonw?(\\.exe)?$') {{
+        try {{
+            $wsh = New-Object -ComObject WScript.Shell
+            $lnkDirs = @(
+                [Environment]::GetFolderPath('Desktop'),
+                [Environment]::GetFolderPath('CommonDesktopDirectory'),
+                (Join-Path ([Environment]::GetFolderPath('Programs')) 'Centro Lirmi')
+            ) | Where-Object {{ $_ -and (Test-Path -LiteralPath $_) }} | Select-Object -Unique
+            foreach ($ld in $lnkDirs) {{
+                Get-ChildItem -LiteralPath $ld -Filter '*Centro*Lirmi*.lnk' -ErrorAction SilentlyContinue | ForEach-Object {{
+                    try {{
+                        $sc = $wsh.CreateShortcut($_.FullName)
+                        if ($sc.IconLocation -like '*centro_lirmi.ico*') {{
+                            $sc.IconLocation = (Join-Path $appDir 'CentroLirmi.exe') + ',0'
+                            $sc.Save()
+                        }}
+                    }} catch {{}}
+                }}
+            }}
+        }} catch {{}}
+    }}
 
     Launch-Detached $launchExe $launchArgs $appDir
     Log "Launched $launchExe"
