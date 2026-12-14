@@ -1097,6 +1097,8 @@ async function syncFastCdp() {
       elapsed_sec?: number;
       downloaded?: number;
       skipped?: string[];
+      pie_count?: number;
+      retirados_count?: number;
       subject?: string;
       asignaturas?: { id: number; nombre: string }[];
       periodos?: { id: number; nombre: string }[];
@@ -1125,7 +1127,11 @@ async function syncFastCdp() {
         state.pendingTracker = sc.pending_tracker;
       }
       const skipNote = sc.skipped?.length ? ` (${sc.skipped.length} cursos sin esa asignatura)` : "";
-      showToast(`Sincronizados ${sc.downloaded} cursos${skipNote} en ${sc.elapsed_sec} s.`, "ok");
+      const flagParts: string[] = [];
+      if (typeof sc.pie_count === "number") flagParts.push(`${sc.pie_count} PIE`);
+      if (typeof sc.retirados_count === "number") flagParts.push(`${sc.retirados_count} retirados`);
+      const flagNote = flagParts.length ? ` · ${flagParts.join(" · ")}` : "";
+      showToast(`Sincronizados ${sc.downloaded} cursos${skipNote} en ${sc.elapsed_sec} s${flagNote}.`, "ok");
     } else {
       showToast(sc?.message || "No se pudo sincronizar vía CDP.", sc?.status === "AUTH_REQUIRED" ? "info" : "error");
     }
@@ -2222,8 +2228,8 @@ function renderPrincipalTab(d: SintesisPayload): string {
         ${
           selectedCourse
             ? `<span class="fp-pill fp-pill-pie">${esc(selectedCourse.short)}</span>
-               <span class="fp-muted fp-num">${selectedCourse.act} activos · x̄1 ${fmtGrade(selectedCourse.avg_x1)} · x̄2 ${fmtGrade(selectedCourse.avg_x2)} · x̄F ${fmtGrade(selectedCourse.avg_xf)}</span>`
-            : `<span class="fp-muted fp-num">${d.courses.length} cursos · ${scopedTotals.act} activos</span>`
+               <span class="fp-muted fp-num">${selectedCourse.act} activos${selectedCourse.ret ? ` · ${selectedCourse.ret} ret.` : ""} · x̄1 ${fmtGrade(selectedCourse.avg_x1)} · x̄2 ${fmtGrade(selectedCourse.avg_x2)} · x̄F ${fmtGrade(selectedCourse.avg_xf)}</span>`
+            : `<span class="fp-muted fp-num">${d.courses.length} cursos · ${scopedTotals.act} activos${t.ret ? ` · ${t.ret} retirados` : ""}</span>`
         }
       </div>
     </section>

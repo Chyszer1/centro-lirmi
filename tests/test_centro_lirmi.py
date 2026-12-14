@@ -222,6 +222,59 @@ class CentroLirmiTests(unittest.TestCase):
         self.assertIn("DOCX", lo["impact"])
         self.assertIn("PDF", lo["impact"])
 
+    def test_reprocess_xls_merges_lirmi_pie_and_withdrawn_flags(self) -> None:
+        xls_dir = self.tmp / "xls_in"
+        xls_dir.mkdir(parents=True, exist_ok=True)
+        fake_xls = xls_dir / "Resumen_01_250899.xls"
+        fake_xls.write_bytes(b"fake")
+
+        rows = [
+            ["Asignatura", "Inglés"],
+            ["Profesor", "Docente Ficticio"],
+            ["Curso", "4° Básico A"],
+            ["Periodo", "SEGUNDO SEMESTRE - 2026"],
+            ["", ""],
+            ["Fecha", "13/12/2026"],
+            ["", ""],
+            ["N°", "Estudiante", "Calif 1", "Calif 2", "x̄1", "x̄2", "x̄F"],
+            [1, "UNO FICTICIO GENERAL", "6.4", "6.6", "6.2", "6.5", "6.4"],
+            [2, "DOS FICTICIO PIE", "6.0", "6.2", "5.9", "6.1", "6.0"],
+            [3, "TRES FICTICIO RETIRADO", "5.0", "", "5.0", "5.0", "5.0"],
+        ]
+
+        class _FakeSheet:
+            nrows = len(rows)
+            ncols = len(rows[7])
+
+            def cell_value(self, r: int, c: int):
+                return rows[r][c] if c < len(rows[r]) else ""
+
+        class _FakeWb:
+            def sheet_by_index(self, idx: int):
+                return _FakeSheet()
+
+        roster = {
+            "Resumen_01_250899.xls": [
+                {"n_lista": 1, "norm_name": "UNO FICTICIO GENERAL", "alt_name": "GENERAL UNO FICTICIO", "es_pie": False, "retirado": False, "fecha_retiro": ""},
+                {"n_lista": 2, "norm_name": "DOS FICTICIO PIE", "alt_name": "PIE DOS FICTICIO", "es_pie": True, "retirado": False, "fecha_retiro": ""},
+                {"n_lista": 3, "norm_name": "TRES FICTICIO RETIRADO", "alt_name": "RETIRADO TRES FICTICIO", "es_pie": False, "retirado": True, "fecha_retiro": "2026-09-15"},
+            ]
+        }
+
+        with mock.patch("xlrd.open_workbook", return_value=_FakeWb()):
+            payload = engine.reprocess_xls_folder(str(xls_dir), str(self.data_dir), lirmi_roster_by_file=roster)
+
+        ev = engine.evaluate_dataset(payload, data_dir=str(self.data_dir))
+        self.assertEqual(ev["totals"]["act"], 2)
+        self.assertEqual(ev["totals"]["ret"], 1)
+        self.assertEqual(ev["totals"]["ex"], 2)
+        self.assertEqual(ev["pie"]["act"], 1)
+        self.assertEqual(ev["pie"]["ex"], 1)
+        by_nl = {s["n_lista"]: s for s in ev["courses"][0]["students"]}
+        self.assertNotIn(3, by_nl)
+        self.assertTrue(by_nl[2]["pie"])
+        self.assertTrue(by_nl[2]["eximido"])
+
     def test_update_sha256_rejection_and_live_update_rollback(self) -> None:
         app_dir = self.tmp / "app"
         app_dir.mkdir(parents=True, exist_ok=True)

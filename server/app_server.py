@@ -340,6 +340,8 @@ def sync_lirmi_fast_cdp(
             "elapsed_sec": res["elapsed_sec"],
             "downloaded": res["downloaded"],
             "skipped": res.get("skipped", []),
+            "pie_count": res.get("pie_count", 0),
+            "retirados_count": res.get("retirados_count", 0),
             "subject": res.get("subject", ""),
             "periodo": res.get("periodo", ""),
             "asignaturas": res.get("asignaturas", []),

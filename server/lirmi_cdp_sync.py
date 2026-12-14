@@ -219,9 +219,14 @@ async def _cdp_inspect_and_cookies(cdp_url: str, periodo_query: str, asignatura_
             return { label, value: sel.value, opts };
           });
 
+          const apiToken = document.querySelector('meta[name="api-token"]')?.content || '';
+          const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || '';
+
           return {
             url: window.location.href,
             userId,
+            apiToken,
+            csrfToken,
             selectedAsignaturaId,
             selectedPeriodoId,
             periodos: rawPeriodos,
@@ -368,6 +373,8 @@ async def _cdp_inspect_and_cookies(cdp_url: str, periodo_query: str, asignatura_
             "selected_periodo_id": int(sel_per_id) if sel_per_id is not None else int(periodo_id),
             "cursos": cursos_resolved,
             "cookies": cookies,
+            "api_token": meta.get("apiToken") or "",
+            "csrf_token": meta.get("csrfToken") or "",
         }
 
 
@@ -433,6 +440,8 @@ def sync_all_courses_cdp(
         old_f.unlink(missing_ok=True)
 
     user_id = info["user_id"]
+    api_token = info.get("api_token") or ""
+    csrf_token = info.get("csrf_token") or ""
     resolved_periodo_id = int(periodo_id) if periodo_id is not None else info["periodo_id"]
     resolved_asig_id = int(asignatura_id) if asignatura_id is not None else info["asignatura_id"]
     chosen_subject_name = asignatura_query or info.get("asignatura_name") or ""
@@ -440,6 +449,55 @@ def sync_all_courses_cdp(
         if int(a["id"]) == resolved_asig_id:
             chosen_subject_name = a["nombre"]
             break
+
+    def _fetch_course_roster(gid: int) -> list[dict]:
+        if not api_token:
+            return []
+        try:
+            m_url = (
+                f"https://libro.lirmi.com/api/v1/cursos-aulas/{gid}/matriculas"
+                f"?curso_id={gid}&asignatura_id={resolved_asig_id}&user_id={user_id}&type=cursos"
+            )
+            m_headers = {
+                **headers,
+                "Accept": "application/json",
+                "X-Requested-With": "XMLHttpRequest",
+                "Authorization": f"Bearer {api_token}",
+            }
+            if csrf_token:
+                m_headers["X-CSRF-TOKEN"] = csrf_token
+            mr = session.get(m_url, headers=m_headers, timeout=20)
+            if mr.status_code != 200:
+                return []
+            data = mr.json().get("data")
+            if not isinstance(data, list):
+                return []
+            out: list[dict] = []
+            for s in data:
+                if not isinstance(s, dict):
+                    continue
+                ap_pat = str(s.get("apellido_paterno") or s.get("apellidoPaterno") or "").strip()
+                ap_mat = str(s.get("apellido_materno") or s.get("apellidoMaterno") or "").strip()
+                nombres = str(s.get("nombres") or "").strip()
+                raw_nl = s.get("numero_lista") if s.get("numero_lista") is not None else s.get("numeroLista")
+                try:
+                    n_lista = int(raw_nl) if raw_nl is not None else None
+                except (ValueError, TypeError):
+                    n_lista = None
+                fecha_ret = str(s.get("fecha_retiro") or s.get("fechaRetiro") or "").strip()
+                out.append(
+                    {
+                        "n_lista": n_lista,
+                        "norm_name": engine.norm_name(f"{ap_pat} {ap_mat} {nombres}"),
+                        "alt_name": engine.norm_name(f"{nombres} {ap_pat} {ap_mat}"),
+                        "es_pie": bool(s.get("es_pie")),
+                        "retirado": bool(fecha_ret),
+                        "fecha_retiro": fecha_ret,
+                    }
+                )
+            return out
+        except Exception:
+            return []
 
     def download_one(item):
         idx, (cname, gid) = item
@@ -450,22 +508,23 @@ def sync_all_courses_cdp(
         )
         r = session.get(url, headers=headers, timeout=45, allow_redirects=True)
         if "login.lirmi.com" in r.url or b"<html" in r.content[:250].lower():
-            return ("AUTH_REQUIRED", cname, None)
+            return ("AUTH_REQUIRED", cname, None, [])
         if r.status_code != 200 or len(r.content) < 1000:
-            return ("SKIP", cname, f"HTTP {r.status_code} ({len(r.content)} bytes)")
+            return ("SKIP", cname, f"HTTP {r.status_code} ({len(r.content)} bytes)", [])
         out_path = os.path.join(sync_dir, f"Resumen_{idx:02d}_{gid}.xls")
         with open(out_path, "wb") as f:
             f.write(r.content)
-        return ("OK", cname, out_path)
+        roster = _fetch_course_roster(gid)
+        return ("OK", cname, out_path, roster)
 
     results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
         results = list(pool.map(download_one, enumerate(info["cursos"], 1)))
 
     ok_results = [r for r in results if r[0] == "OK"]
-    skipped = [c for st, c, _ in results if st == "SKIP"]
+    skipped = [c for st, c, _, _ in results if st == "SKIP"]
 
-    if not ok_results and any(st == "AUTH_REQUIRED" for st, _, _ in results):
+    if not ok_results and any(st == "AUTH_REQUIRED" for st, _, _, _ in results):
         return {
             "status": "AUTH_REQUIRED",
             "message": "La sesión de Lirmi expiró. Inicia sesión manualmente en la ventana de Chrome Lirmi y reintenta.",
@@ -477,12 +536,30 @@ def sync_all_courses_cdp(
             "message": f"No se descargaron planillas válidas para la asignatura seleccionada (ID {resolved_asig_id}). Verifica que esa asignatura tenga calificaciones en Lirmi.",
         }
 
-    payload = engine.reprocess_xls_folder(sync_dir, data_dir)
+    roster_by_file = {
+        os.path.basename(out_path): roster
+        for _, _, out_path, roster in ok_results
+        if out_path and roster
+    }
+    payload = engine.reprocess_xls_folder(sync_dir, data_dir, lirmi_roster_by_file=roster_by_file)
     if chosen_subject_name and not payload.get("subject"):
         payload["subject"] = chosen_subject_name
         engine.save_dataset(data_dir, payload)
     if payload.get("subject"):
         engine.save_profile_config(data_dir, subject=payload["subject"])
+
+    pie_count = sum(
+        1
+        for c in payload.get("courses", [])
+        for s in c.get("students", [])
+        if not s.get("retirado") and s.get("pie_pdf")
+    )
+    retirados_count = sum(
+        1
+        for c in payload.get("courses", [])
+        for s in c.get("students", [])
+        if s.get("retirado")
+    )
 
     elapsed = round(time.perf_counter() - t0, 1)
     return {
@@ -490,6 +567,8 @@ def sync_all_courses_cdp(
         "elapsed_sec": elapsed,
         "downloaded": len(ok_results),
         "skipped": skipped,
+        "pie_count": pie_count,
+        "retirados_count": retirados_count,
         "subject": payload.get("subject") or chosen_subject_name,
         "periodo": payload.get("periodo") or periodo_query,
         "asignaturas": info.get("asignaturas", []),

@@ -211,8 +211,8 @@ def resolve_synthesis_col(c_data, general_min=6.3, pie_min=6.0, overrides=None):
     return None
 
 
-def reprocess_xls_folder(xls_folder, data_dir, pie_pdf_path=None):
-    """Re-read Lirmi .xls exports in xls_folder while preserving retired/PIE flags from existing dataset or PIE PDF."""
+def reprocess_xls_folder(xls_folder, data_dir, pie_pdf_path=None, lirmi_roster_by_file=None):
+    """Re-read Lirmi .xls exports in xls_folder while merging Lirmi roster flags (PIE/retired) and PIE PDF fallback."""
     import xlrd
     import pypdf
 
@@ -305,6 +305,17 @@ def reprocess_xls_folder(xls_folder, data_dir, pie_pdf_path=None):
         prev_pie_names = {norm_name(s["nombre"]) for s in prev_c.get("students", []) if s.get("pie_pdf")}
         pdf_pie = pie_names_by_course.get(idx, [])
 
+        lirmi_roster = (lirmi_roster_by_file or {}).get(os.path.basename(xp)) or []
+        lirmi_by_name = {}
+        lirmi_by_nl = {}
+        for item in lirmi_roster:
+            if item.get("norm_name"):
+                lirmi_by_name[item["norm_name"]] = item
+            if item.get("alt_name"):
+                lirmi_by_name[item["alt_name"]] = item
+            if item.get("n_lista") is not None:
+                lirmi_by_nl[int(item["n_lista"])] = item
+
         students = []
         for r in range(8, sh.nrows):
             raw_n = sh.cell_value(r, 0)
@@ -329,9 +340,23 @@ def reprocess_xls_folder(xls_folder, data_dir, pie_pdf_path=None):
                 if g is None:
                     missing.append(h)
 
-            is_pie = any(pn == sn or pn in sn or sn in pn for pn in pdf_pie) if pdf_pie else (sn in prev_pie_names)
-            is_ret = sn in prev_ret_names
-            students.append({
+            lirmi_match = lirmi_by_name.get(sn)
+            if lirmi_match is None and n_lista in lirmi_by_nl:
+                cand = lirmi_by_nl[n_lista]
+                sn_tokens = set(sn.split())
+                cand_tokens = set((cand.get("norm_name") or "").split())
+                if sn_tokens & cand_tokens:
+                    lirmi_match = cand
+
+            pdf_pie_match = any(pn == sn or pn in sn or sn in pn for pn in pdf_pie) if pdf_pie else False
+            if lirmi_match is not None:
+                is_pie = bool(lirmi_match.get("es_pie")) or pdf_pie_match
+                is_ret = bool(lirmi_match.get("retirado"))
+            else:
+                is_pie = pdf_pie_match if pdf_pie else (sn in prev_pie_names)
+                is_ret = sn in prev_ret_names
+
+            st_row = {
                 "n_lista": n_lista,
                 "nombre": nombre,
                 "x1": x1,
@@ -342,7 +367,12 @@ def reprocess_xls_folder(xls_folder, data_dir, pie_pdf_path=None):
                 "retirado": is_ret,
                 "pie_dom": is_pie,
                 "pie_pdf": is_pie,
-            })
+            }
+            if lirmi_match is not None:
+                st_row["pie_lirmi"] = bool(lirmi_match.get("es_pie"))
+                if lirmi_match.get("fecha_retiro"):
+                    st_row["fecha_retiro"] = lirmi_match["fecha_retiro"]
+            students.append(st_row)
 
         parsed_courses.append({
             "course": {"idx": idx, "grupo_id": gid, "name": std_name, "short": short_name, "xls": os.path.basename(xp)},
