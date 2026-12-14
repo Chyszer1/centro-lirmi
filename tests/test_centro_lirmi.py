@@ -39,7 +39,7 @@ class _QuietHandler(http.server.SimpleHTTPRequestHandler):
 
 def _make_bundle_zip(src_root: Path, out_zip: Path, override_version: str | None = None, break_launcher: bool = False) -> str:
     with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
-        for rel in ("launcher.py", "ui/app.html", "assets/centro_lirmi.ico", "assets/logo.svg", "assets/templates/monitoreo-base.docx"):
+        for rel in ("launcher.py", "ui/app.html", "assets/centro_lirmi.ico", "assets/centro_lirmi.png", "assets/logo.svg", "assets/templates/monitoreo-base.docx"):
             p = src_root / rel
             if rel == "launcher.py" and break_launcher:
                 zf.writestr(rel, "import sys\nsys.exit(1)\n")
@@ -299,6 +299,14 @@ class CentroLirmiTests(unittest.TestCase):
         self.assertIn("Launch-Detached", txt)
         self.assertIn("Stop-AppProcesses", txt)
         self.assertIn("Centro Lirmi Con Espacios\\data", txt)
+
+    def test_installer_and_logo_assets_are_wired(self) -> None:
+        iss = (REPO_ROOT / "packaging" / "centro_lirmi.iss").read_text(encoding="utf-8")
+        self.assertIn('IconFilename: "{app}\\CentroLirmi.exe"', iss)
+        self.assertNotIn('IconFilename: "{app}\\assets\\centro_lirmi.ico"', iss)
+        self.assertTrue((REPO_ROOT / "assets" / "centro_lirmi.ico").is_file())
+        self.assertTrue((REPO_ROOT / "assets" / "centro_lirmi.png").is_file())
+        self.assertTrue((REPO_ROOT / "assets" / "logo.svg").is_file())
 
     def test_update_sha256_rejection_and_live_update_rollback(self) -> None:
         app_dir = self.tmp / "app"

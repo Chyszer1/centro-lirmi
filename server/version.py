@@ -6,7 +6,7 @@ import os
 
 APP_NAME = "Centro Lirmi"
 APP_SLUG = "centro-lirmi"
-APP_VERSION = "1.0.7"
+APP_VERSION = "1.0.8"
 DEFAULT_GITHUB_REPO = "ChyszEr1/centro-lirmi"
 
 

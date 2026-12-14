@@ -18,6 +18,7 @@ PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\dist
 OutputBaseFilename=CentroLirmi-Setup-v{#AppVersion}
 SetupIconFile=..\assets\centro_lirmi.ico
+UninstallDisplayIcon={app}\CentroLirmi.exe
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -42,9 +43,9 @@ Name: "{localappdata}\Centro Lirmi\Documentos Institucionales\Exportaciones\Sint
 Name: "{localappdata}\Centro Lirmi\Documentos Institucionales\Exportaciones\Monitoreos"; Flags: uninsneveruninstall
 
 [Icons]
-Name: "{group}\Centro Lirmi"; Filename: "{app}\CentroLirmi.exe"; IconFilename: "{app}\assets\centro_lirmi.ico"
+Name: "{group}\Centro Lirmi"; Filename: "{app}\CentroLirmi.exe"; IconFilename: "{app}\CentroLirmi.exe"
 Name: "{group}\Documentos Institucionales"; Filename: "{localappdata}\Centro Lirmi\Documentos Institucionales"
-Name: "{autodesktop}\Centro Lirmi"; Filename: "{app}\CentroLirmi.exe"; IconFilename: "{app}\assets\centro_lirmi.ico"; Tasks: desktopicon
+Name: "{autodesktop}\Centro Lirmi"; Filename: "{app}\CentroLirmi.exe"; IconFilename: "{app}\CentroLirmi.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\CentroLirmi.exe"; Description: "Abrir Centro Lirmi"; Flags: nowait postinstall skipifsilent

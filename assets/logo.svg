@@ -1,8 +1,23 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <path d="M22 14H88L106 32V114H22Z" fill="#FFFDF8" stroke="#17324D" stroke-width="6" stroke-linejoin="round"/>
-  <path d="M88 14H106L88 32Z" fill="#D8684B"/>
-  <rect x="34" y="42" width="44" height="8" rx="4" fill="#17324D"/>
-  <rect x="34" y="58" width="56" height="8" rx="4" fill="#5C8EA7"/>
-  <rect x="34" y="74" width="38" height="8" rx="4" fill="#2F8C72"/>
-  <circle cx="84" cy="94" r="10" fill="#D9A93A"/>
+  <!-- Deep navy rounded app tile -->
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="#17324D"/>
+  <!-- Subtle border highlight -->
+  <rect x="8.5" y="8.5" width="111" height="111" rx="25.5" fill="none" stroke="#2D5278" stroke-width="2.5"/>
+
+  <!-- Warm ivory gradebook / report card with clipped folded corner -->
+  <path d="M32 24H82L100 42V102C100 105.3 97.3 108 94 108H32C28.7 108 26 105.3 26 102V30C26 26.7 28.7 24 32 24Z" fill="#FFFDF8"/>
+  <!-- Coral folded dog-ear flap -->
+  <path d="M82 24L100 42H85C83.3 42 82 40.7 82 39V24Z" fill="#C85235"/>
+
+  <!-- Top header bar -->
+  <rect x="36" y="37" width="34" height="7" rx="3.5" fill="#17324D"/>
+
+  <!-- Ascending 3-bar grade analytics chart -->
+  <rect x="36" y="76" width="11" height="20" rx="4" fill="#3F728C"/>
+  <rect x="52" y="64" width="11" height="32" rx="4" fill="#D9A93A"/>
+  <rect x="68" y="52" width="11" height="44" rx="4" fill="#21785F"/>
+
+  <!-- Emerald exemption / verification badge -->
+  <circle cx="92" cy="92" r="19" fill="#21785F" stroke="#17324D" stroke-width="4.5"/>
+  <path d="M84 92.2L89.5 97.6L100.5 86.2" fill="none" stroke="#FFFDF8" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

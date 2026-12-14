@@ -9,6 +9,7 @@ ROOT = Path(SPECPATH).resolve().parent
 datas = [
     (str(ROOT / "ui" / "app.html"), "ui"),
     (str(ROOT / "assets" / "centro_lirmi.ico"), "assets"),
+    (str(ROOT / "assets" / "centro_lirmi.png"), "assets"),
     (str(ROOT / "assets" / "logo.svg"), "assets"),
     (str(ROOT / "assets" / "templates" / "monitoreo-base.docx"), "assets/templates"),
     (str(ROOT / "server"), "server"),

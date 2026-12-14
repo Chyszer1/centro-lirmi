@@ -206,7 +206,10 @@ def build_host_html(token: str) -> str:
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Centro Lirmi · Ferpalette</title>
+  <link rel="icon" type="image/png" sizes="256x256" href="/icon-256.png" />
   <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="apple-touch-icon" href="/icon-256.png" />
   <style>
     html, body {{
       margin: 0;
@@ -444,6 +447,14 @@ class CentroRequestHandler(BaseHTTPRequestHandler):
                 self._send_bytes(HTTPStatus.OK, "image/svg+xml; charset=utf-8", svg_path.read_bytes())
                 return
             self._send_bytes(HTTPStatus.NO_CONTENT, "image/svg+xml", b"")
+            return
+
+        if path == "/icon-256.png":
+            png_path = PLUGIN_ROOT / "assets" / "centro_lirmi.png"
+            if png_path.is_file():
+                self._send_bytes(HTTPStatus.OK, "image/png", png_path.read_bytes())
+                return
+            self._send_bytes(HTTPStatus.NO_CONTENT, "image/png", b"")
             return
 
         if path == "/api/health":

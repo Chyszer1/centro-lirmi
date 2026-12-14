@@ -3083,12 +3083,17 @@ function render() {
     <div class="fp-shell">
       <header class="fp-header">
         <div class="fp-brand">
-          <svg class="fp-mark" viewBox="0 0 120 120" aria-hidden="true">
-            <path d="M14 10H88L106 28V110H14Z" fill="var(--fp-surface)" stroke="var(--fp-ink)" stroke-width="6" stroke-linejoin="round"/>
-            <path d="M88 10H106L88 28Z" fill="var(--fp-coral)"/>
-            <path d="M27 35H63V47H40V57H59V69H40V91H27Z" fill="var(--fp-ink)"/>
-            <path d="M64 35H82C93 35 100 42 100 52C100 62 93 69 82 69H76V91H64Z" fill="var(--fp-blue)"/>
-            <rect x="59" y="60" width="8" height="8" rx="2" fill="var(--fp-yellow)"/>
+          <svg class="fp-mark" viewBox="0 0 128 128" aria-hidden="true">
+            <rect x="6" y="6" width="116" height="116" rx="28" fill="#17324D"/>
+            <rect x="8.5" y="8.5" width="111" height="111" rx="25.5" fill="none" stroke="#2D5278" stroke-width="2.5"/>
+            <path d="M32 24H82L100 42V102C100 105.3 97.3 108 94 108H32C28.7 108 26 105.3 26 102V30C26 26.7 28.7 24 32 24Z" fill="#FFFDF8"/>
+            <path d="M82 24L100 42H85C83.3 42 82 40.7 82 39V24Z" fill="#C85235"/>
+            <rect x="36" y="37" width="34" height="7" rx="3.5" fill="#17324D"/>
+            <rect x="36" y="76" width="11" height="20" rx="4" fill="#3F728C"/>
+            <rect x="52" y="64" width="11" height="32" rx="4" fill="#D9A93A"/>
+            <rect x="68" y="52" width="11" height="44" rx="4" fill="#21785F"/>
+            <circle cx="92" cy="92" r="19" fill="#21785F" stroke="#17324D" stroke-width="4.5"/>
+            <path d="M84 92.2L89.5 97.6L100.5 86.2" fill="none" stroke="#FFFDF8" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
           <div>
             <h1 class="fp-title">Centro Lirmi</h1>
