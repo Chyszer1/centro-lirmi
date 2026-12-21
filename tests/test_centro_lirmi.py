@@ -963,6 +963,29 @@ class CentroLirmiTests(unittest.TestCase):
             except Exception:
                 pass
 
+    def test_convert_to_pdf_encodes_spaces_in_lo_profile_uri(self) -> None:
+        lo_profile = self.tmp / "Centro Lirmi" / "data" / "lo_profile"
+        out_dir = self.tmp / "out_pdf"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        docx_path = out_dir / "Monitoreo 3° Básico A.docx"
+        docx_path.write_bytes(b"placeholder")
+        expected_pdf = out_dir / "Monitoreo 3° Básico A.pdf"
+
+        def _fake_run(cmd, **_kwargs):
+            expected_pdf.write_bytes(b"%PDF-1.4\n")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.object(engine.app_paths, "find_libreoffice", return_value=r"C:\Program Files\LibreOffice\program\soffice.com"):
+            with mock.patch.object(engine.subprocess, "run", side_effect=_fake_run) as run_mock:
+                res = engine.convert_to_pdf(str(docx_path), str(out_dir), str(lo_profile))
+
+        self.assertEqual(res, str(expected_pdf))
+        cmd = run_mock.call_args[0][0]
+        user_inst_arg = next(arg for arg in cmd if arg.startswith("-env:UserInstallation="))
+        self.assertEqual(user_inst_arg, f"-env:UserInstallation={lo_profile.resolve().as_uri()}")
+        self.assertIn("Centro%20Lirmi/data/lo_profile", user_inst_arg)
+        self.assertNotIn(" ", user_inst_arg)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ import re
 import subprocess
 import unicodedata
 from datetime import datetime
+from pathlib import Path
 
 import docx
 from docx.shared import Cm, Pt, RGBColor
@@ -958,7 +959,7 @@ def convert_to_pdf(docx_path, out_dir, lo_profile_dir):
     if not soffice:
         return None
     os.makedirs(lo_profile_dir, exist_ok=True)
-    lo_uri = "file:///" + lo_profile_dir.replace("\\", "/")
+    lo_uri = Path(lo_profile_dir).resolve().as_uri()
     subprocess.run(
         [soffice, "--headless", f"-env:UserInstallation={lo_uri}", "--convert-to", "pdf", "--outdir", out_dir, docx_path],
         check=True,
