@@ -48,7 +48,7 @@ class _QuietHandler(http.server.SimpleHTTPRequestHandler):
 
 def _make_bundle_zip(src_root: Path, out_zip: Path, override_version: str | None = None, break_launcher: bool = False) -> str:
     with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
-        for rel in ("launcher.py", "ui/app.html", "assets/centro_lirmi.ico", "assets/centro_lirmi.png", "assets/logo.svg", "assets/templates/monitoreo-base.docx"):
+        for rel in ("launcher.py", "ui/app.html", "assets/centro_lirmi.ico", "assets/centro_lirmi.png", "assets/logo.svg", "assets/templates/monitoreo-base.docx", "assets/templates/monitoreo-anual.docx"):
             p = src_root / rel
             if rel == "launcher.py" and break_launcher:
                 zf.writestr(rel, "import sys\nsys.exit(1)\n")
@@ -985,6 +985,132 @@ class CentroLirmiTests(unittest.TestCase):
         self.assertEqual(user_inst_arg, f"-env:UserInstallation={lo_profile.resolve().as_uri()}")
         self.assertIn("Centro%20Lirmi/data/lo_profile", user_inst_arg)
         self.assertNotIn(" ", user_inst_arg)
+
+    def test_annual_monitoreo_format_and_sem1_import(self) -> None:
+        import openpyxl
+
+        desktop_settings.save_profile(
+            self.data_dir,
+            {"school_name": "Escuela Ficticia Sur", "teacher_name": "Docente Prueba"},
+        )
+        payload = {
+            "updated_at": "21-12-2026",
+            "subject": "Matemática Ficticia",
+            "periodo": "SEGUNDO SEMESTRE - 2026",
+            "teacher_name": "Docente Prueba",
+            "courses": [
+                {
+                    "course": {"idx": 1, "grupo_id": 0, "name": "4° Básico Ficticio", "short": "4° Fic", "xls": "f.xls"},
+                    "calif_headers": ["Calif 1", "Calif 2", "Calif 3"],
+                    "students": [
+                        {
+                            "n_lista": 1,
+                            "nombre": "ESTUDIANTE UNO PRUEBA",
+                            "x1": 6.4,
+                            "grades": {"Calif 1": 6.5, "Calif 2": 6.6, "Calif 3": None},
+                            "missing": ["Calif 3"],
+                            "x2": 6.6,
+                            "xf": 6.5,
+                            "retirado": False,
+                            "pie_dom": False,
+                            "pie_pdf": False,
+                        },
+                        {
+                            "n_lista": 2,
+                            "nombre": "ESTUDIANTE DOS PRUEBA",
+                            "x1": 3.5,
+                            "grades": {"Calif 1": 3.2, "Calif 2": 3.8, "Calif 3": 3.5},
+                            "missing": [],
+                            "x2": 3.5,
+                            "xf": 3.5,
+                            "retirado": False,
+                            "pie_dom": False,
+                            "pie_pdf": False,
+                        },
+                    ],
+                }
+            ],
+        }
+        engine.save_dataset(str(self.data_dir), payload)
+
+        # Create a 1st semester XLSX to import for Prueba Síntesis Primer Semestre
+        sem1_xlsx = self.tmp / "sem1_ficticio.xlsx"
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["COLEGIO FICTICIO"])
+        ws.append(["Asignatura:", "Matemática Ficticia"])
+        ws.append(["Curso:", "4° Básico Ficticio"])
+        ws.append(["Profesor:", "Docente Prueba"])
+        ws.append(["Periodo:", "PRIMER SEMESTRE - 2026"])
+        ws.append(["Fecha:", "15/07/2026"])
+        ws.append([])
+        ws.append(["Nº", "Estudiantes", "Calif 1", "Calif 2", "x̄1"])
+        ws.append([1, "ESTUDIANTE UNO PRUEBA", 6.5, "", 6.5])
+        ws.append([2, "ESTUDIANTE DOS PRUEBA", 3.6, 3.8, 3.7])
+        wb.save(sem1_xlsx)
+
+        course_key = "sync::4° Básico Ficticio"
+        save_annual_fn = local_web_server.TOOL_REGISTRY["save_monitoreo_annual"]
+        import_sem1_fn = local_web_server.TOOL_REGISTRY["import_monitoreo_sem1_excel"]
+        toggle_syn_fn = local_web_server.TOOL_REGISTRY["toggle_monitoreo_synthesis"]
+        export_fn = local_web_server.TOOL_REGISTRY["export_monitoreo_docx"]
+
+        with mock.patch.object(app_server, "DATA_DIR", str(self.data_dir)):
+            toggle_syn_fn(course_key=course_key, eval_name="Calif 3", is_synthesis=True, out_dir=str(self.tmp / "out_syn"))
+            import_sem1_fn(course_key=course_key, xls_path=str(sem1_xlsx))
+            res_save = save_annual_fn(
+                course_key=course_key,
+                unidad_0_objetivos="Reforzar resolución de problemas y lectura comprensiva.",
+                manual_columns={
+                    "diagnostico": {
+                        "matricula": "2/2",
+                        "promedio": "4,9",
+                        "adecuado": "1",
+                        "elemental": "0",
+                        "insuficiente": "1",
+                        "insuficiente_nombres": "ESTUDIANTE DOS PRUEBA 3,4",
+                        "sin_nota": "0",
+                    }
+                },
+                eval_notes={
+                    "anual::diagnostico": {"oa_indicador": "OA 1 inicial", "plan_remedial": "Nivelación marzo"},
+                    "anual::prom_anual": {"oa_indicador": "OA 5", "plan_remedial": "Tutoría final"},
+                },
+            ).structuredContent
+
+            c_mon = res_save["courses"][0]
+            annual = c_mon["annual"]
+            self.assertEqual(annual["promedio_final_curso"], 5.0)
+            by_k = {c["key"]: c for c in annual["columns"]}
+            self.assertEqual(by_k["diagnostico"]["mode"], "manual")
+            self.assertEqual(by_k["diagnostico"]["counts"]["adecuado"], 1)
+            self.assertEqual(by_k["prom_1_sem"]["average"], 5.0)
+            self.assertEqual(by_k["prom_2_sem"]["average"], 5.0)
+            self.assertEqual(by_k["sintesis_1_sem"]["mode"], "auto")
+            self.assertEqual(by_k["sintesis_1_sem"]["exempted_count"], 1)
+            self.assertEqual(by_k["sintesis_1_sem"]["graded_count"], 1)
+            self.assertEqual(by_k["sintesis_2_sem"]["exempted_count"], 1)
+            self.assertEqual(by_k["prom_anual"]["average"], 5.0)
+
+            out_dir = self.tmp / "out_anual"
+            with mock.patch("app_paths.find_libreoffice", return_value=None):
+                exp = export_fn(course_key=course_key, out_dir=str(out_dir), template_format="anual").structuredContent
+        docx_path = Path(exp["generated"][0]["path"])
+        self.assertTrue(docx_path.is_file())
+        self.assertTrue(docx_path.name.startswith("Monitoreo Anual "))
+        with zipfile.ZipFile(docx_path, "r") as zf:
+            xml = zf.read("word/document.xml").decode("utf-8")
+        self.assertIn("MONITOREO ANUAL 2026.", xml)
+        self.assertIn("PROMEDIO FINAL CURSO: 5,0", xml)
+        self.assertIn("DIAGNÓSTICO LIRMI", xml)
+        self.assertIn("PROMEDIO PRIMER SEMESTRE", xml)
+        self.assertIn("PROMEDIO SEGUNDO SEMESTRE", xml)
+        self.assertIn("PRIMER SEMESTRE", xml)
+        self.assertIn("SEGUNDO SEMESTRE", xml)
+        self.assertIn("PROMEDIO ANUAL", xml)
+        self.assertIn("UNIDAD 0 (2027)", xml)
+        self.assertIn("Reforzar resolución de problemas", xml)
+        self.assertIn("OA 1 inicial", xml)
 
 
 if __name__ == "__main__":

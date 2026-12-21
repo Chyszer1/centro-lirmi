@@ -12,6 +12,7 @@ datas = [
     (str(ROOT / "assets" / "centro_lirmi.png"), "assets"),
     (str(ROOT / "assets" / "logo.svg"), "assets"),
     (str(ROOT / "assets" / "templates" / "monitoreo-base.docx"), "assets/templates"),
+    (str(ROOT / "assets" / "templates" / "monitoreo-anual.docx"), "assets/templates"),
     (str(ROOT / "server"), "server"),
 ] + collect_data_files("certifi")
 

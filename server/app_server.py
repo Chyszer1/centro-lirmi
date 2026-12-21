@@ -221,6 +221,69 @@ def save_monitoreo_notes(course_key: str, eval_notes: dict) -> CallToolResult:
     return CallToolResult(content=[TextContent(type="text", text="Guardado")], structuredContent=data)
 
 
+@mcp.tool(name="save_monitoreo_annual", title="Guardar Monitoreo Anual", meta={"ui": {"visibility": ["app"]}})
+def save_monitoreo_annual(
+    course_key: str,
+    unidad_0_objetivos: str = "",
+    manual_columns: dict | None = None,
+    eval_notes: dict | None = None,
+) -> CallToolResult:
+    monitoreo_engine.save_annual_course_config(
+        DATA_DIR,
+        course_key,
+        unidad_0_objetivos=unidad_0_objetivos,
+        manual_columns=manual_columns,
+        eval_notes=eval_notes,
+    )
+    data = monitoreo_engine.get_all_monitoreos(DATA_DIR)
+    return CallToolResult(content=[TextContent(type="text", text="Monitoreo anual guardado")], structuredContent=data)
+
+
+@mcp.tool(name="import_monitoreo_sem1_excel", title="Importar Excel 1° Semestre para Monitoreo Anual", meta={"ui": {"visibility": ["app"]}})
+def import_monitoreo_sem1_excel(
+    course_key: str,
+    xls_path: str,
+    synthesis_col: str | None = None,
+    general_min: float = 6.3,
+    pie_min: float = 6.0,
+) -> CallToolResult:
+    parsed = monitoreo_engine.import_annual_sem1_excel(
+        DATA_DIR,
+        course_key,
+        xls_path,
+        synthesis_col=synthesis_col,
+        general_min=general_min,
+        pie_min=pie_min,
+    )
+    data = monitoreo_engine.get_all_monitoreos(DATA_DIR, general_min=general_min, pie_min=pie_min)
+    data["selected_key"] = course_key
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Excel 1° Semestre importado ({parsed.get('curso', '')}).")],
+        structuredContent=data,
+    )
+
+
+@mcp.tool(name="set_monitoreo_sem1_synthesis", title="Elegir columna de Síntesis 1° Semestre", meta={"ui": {"visibility": ["app"]}})
+def set_monitoreo_sem1_synthesis(
+    course_key: str,
+    synthesis_col: str,
+    general_min: float = 6.3,
+    pie_min: float = 6.0,
+) -> CallToolResult:
+    monitoreo_engine.set_annual_sem1_synthesis(DATA_DIR, course_key, synthesis_col)
+    data = monitoreo_engine.get_all_monitoreos(DATA_DIR, general_min=general_min, pie_min=pie_min)
+    data["selected_key"] = course_key
+    return CallToolResult(content=[TextContent(type="text", text="Síntesis 1° Semestre actualizada.")], structuredContent=data)
+
+
+@mcp.tool(name="clear_monitoreo_sem1_excel", title="Quitar Excel 1° Semestre de Monitoreo Anual", meta={"ui": {"visibility": ["app"]}})
+def clear_monitoreo_sem1_excel(course_key: str) -> CallToolResult:
+    monitoreo_engine.clear_annual_sem1_excel(DATA_DIR, course_key)
+    data = monitoreo_engine.get_all_monitoreos(DATA_DIR)
+    data["selected_key"] = course_key
+    return CallToolResult(content=[TextContent(type="text", text="Excel 1° Semestre quitado.")], structuredContent=data)
+
+
 @mcp.tool(name="import_monitoreo_excel", title="Importar Excel Lirmi a Monitoreos", meta={"ui": {"visibility": ["app"]}})
 def import_monitoreo_excel(xls_path: str, withdrawn_numbers: list[int] | None = None) -> CallToolResult:
     parsed = monitoreo_engine.add_or_update_custom_source(DATA_DIR, xls_path, withdrawn_numbers=withdrawn_numbers)
@@ -287,13 +350,18 @@ def export_monitoreo_docx(
     general_min: float = 6.3,
     pie_min: float = 6.0,
     require_complete: bool = True,
+    template_format: str = "evaluaciones",
 ) -> CallToolResult:
     data = monitoreo_engine.get_all_monitoreos(DATA_DIR, general_min=general_min, pie_min=pie_min, require_complete=require_complete)
     target = next((c for c in data["courses"] if c["key"] == course_key), None)
     if not target:
         raise ValueError(f"Curso no encontrado en Monitoreos: {course_key}")
     dest = out_dir or data["default_out_dir"]
-    files = monitoreo_engine.generate_monitoreo_docx(target, dest, DATA_DIR)
+    fmt = (template_format or "evaluaciones").strip().lower()
+    if fmt == "anual":
+        files = monitoreo_engine.generate_monitoreo_anual_docx(target, dest, DATA_DIR)
+    else:
+        files = monitoreo_engine.generate_monitoreo_docx(target, dest, DATA_DIR)
     return CallToolResult(
         content=[TextContent(type="text", text=f"Exportado Monitoreo ({len(files)} archivos).")],
         structuredContent={

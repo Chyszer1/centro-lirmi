@@ -122,6 +122,48 @@ interface MonitoreoEval {
   plan_remedial: string;
 }
 
+interface MonitoreoAnnualCol {
+  key: string;
+  name: string;
+  mode: "auto" | "manual";
+  is_synthesis: boolean;
+  graded_count: number;
+  active_students: number;
+  expected_count?: number;
+  exempted_count?: number;
+  exempted_students?: MonitoreoBandStudent[];
+  average: number | null;
+  counts: {
+    adecuado: number;
+    elemental: number;
+    insuficiente: number;
+    sin_nota: number;
+  };
+  students_by_band: {
+    adecuado: MonitoreoBandStudent[];
+    elemental: MonitoreoBandStudent[];
+    insuficiente: MonitoreoBandStudent[];
+    sin_nota: MonitoreoBandStudent[];
+  };
+  oa_indicador: string;
+  plan_remedial: string;
+  manual_fields: Record<string, string> | null;
+}
+
+interface MonitoreoAnnualData {
+  promedio_final_curso: number | null;
+  unidad_0_objetivos: string;
+  sem1_imported: {
+    source_path: string;
+    curso: string;
+    asignatura: string;
+    periodo: string;
+    calif_headers: string[];
+    synthesis_col: string | null;
+  } | null;
+  columns: MonitoreoAnnualCol[];
+}
+
 interface MonitoreoCourse {
   key: string;
   is_custom: boolean;
@@ -135,6 +177,7 @@ interface MonitoreoCourse {
   total_students: number;
   students_roster: { n_lista: number; nombre: string; retirado: boolean }[];
   evaluations: MonitoreoEval[];
+  annual?: MonitoreoAnnualData;
 }
 
 interface MonitoreosPayload {
@@ -368,6 +411,16 @@ const state = {
   monDrafts: {} as Record<string, Record<string, { oa_indicador: string; plan_remedial: string }>>,
   monDirty: false,
   monOutDir: "" as string,
+  monFormat: "evaluaciones" as "evaluaciones" | "anual",
+  selectedAnnualColKey: "" as string,
+  monAnnualDrafts: {} as Record<
+    string,
+    {
+      unidad_0_objetivos: string;
+      manual_columns: Record<string, Record<string, string>>;
+      notes: Record<string, { oa_indicador: string; plan_remedial: string }>;
+    }
+  >,
   monGenerated: [] as { name: string; path: string; uri: string }[],
   monBandOpen: null as null | "elemental" | "insuficiente" | "sin_nota" | "eximido",
   showMonTools: false,
@@ -469,6 +522,30 @@ function syncMonDrafts(mp: MonitoreosPayload) {
           oa_indicador: ev.oa_indicador || "",
           plan_remedial: ev.plan_remedial || "",
         };
+      }
+    }
+    if (c.annual) {
+      if (!state.monAnnualDrafts[c.key]) {
+        state.monAnnualDrafts[c.key] = {
+          unidad_0_objetivos: c.annual.unidad_0_objetivos || "",
+          manual_columns: {},
+          notes: {},
+        };
+      }
+      const ad = state.monAnnualDrafts[c.key];
+      if (!ad.unidad_0_objetivos && c.annual.unidad_0_objetivos) {
+        ad.unidad_0_objetivos = c.annual.unidad_0_objetivos;
+      }
+      for (const col of c.annual.columns) {
+        if (!ad.notes[col.key]) {
+          ad.notes[col.key] = {
+            oa_indicador: col.oa_indicador || "",
+            plan_remedial: col.plan_remedial || "",
+          };
+        }
+        if (col.manual_fields && !ad.manual_columns[col.key]) {
+          ad.manual_columns[col.key] = { ...col.manual_fields };
+        }
       }
     }
   }
@@ -644,6 +721,120 @@ async function saveMonNotes(mc: MonitoreoCourse, silent = false) {
   }
 }
 
+async function saveMonAnnual(mc: MonitoreoCourse, silent = false) {
+  const ad = state.monAnnualDrafts[mc.key] || {
+    unidad_0_objetivos: mc.annual?.unidad_0_objetivos || "",
+    manual_columns: {},
+    notes: {},
+  };
+  const evalNotes: Record<string, { oa_indicador: string; plan_remedial: string }> = {};
+  for (const col of mc.annual?.columns || []) {
+    const n = ad.notes[col.key] || {
+      oa_indicador: col.oa_indicador || "",
+      plan_remedial: col.plan_remedial || "",
+    };
+    evalNotes[`anual::${col.key}`] = n;
+  }
+  const res = await app.callServerTool({
+    name: "save_monitoreo_annual",
+    arguments: {
+      course_key: mc.key,
+      unidad_0_objetivos: ad.unidad_0_objetivos || "",
+      manual_columns: ad.manual_columns || {},
+      eval_notes: evalNotes,
+    },
+  });
+  if (res?.structuredContent) {
+    state.monitoreos = res.structuredContent as unknown as MonitoreosPayload;
+    state.monDirty = false;
+  }
+  if (!silent) {
+    showToast(`Monitoreo anual guardado para ${mc.curso} (${mc.asignatura}).`, "ok");
+    render();
+  }
+}
+
+async function importMonSem1Excel(mc: MonitoreoCourse) {
+  const inp = document.getElementById("monSem1ImportInput") as HTMLInputElement | null;
+  const xlsPath = inp?.value?.trim();
+  if (!xlsPath) {
+    showToast("Ingresa la ruta del Excel de 1° Semestre (.xls o .xlsx).", "error");
+    return;
+  }
+  state.busy = true;
+  showToast("Importando Excel de 1° Semestre...", "info");
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "import_monitoreo_sem1_excel",
+      arguments: {
+        course_key: mc.key,
+        xls_path: xlsPath,
+        general_min: state.params.general_min,
+        pie_min: state.params.pie_min,
+      },
+    });
+    if (res?.structuredContent) {
+      const mp = res.structuredContent as unknown as MonitoreosPayload;
+      state.monitoreos = mp;
+      syncMonDrafts(mp);
+      showToast("Excel de 1° Semestre cargado para Prueba Síntesis.", "ok");
+    }
+  } catch (err) {
+    showToast("Error importando Excel 1° Semestre: " + (err instanceof Error ? err.message : String(err)), "error");
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function setMonSem1Synthesis(mc: MonitoreoCourse, synthesisCol: string) {
+  state.busy = true;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "set_monitoreo_sem1_synthesis",
+      arguments: {
+        course_key: mc.key,
+        synthesis_col: synthesisCol,
+        general_min: state.params.general_min,
+        pie_min: state.params.pie_min,
+      },
+    });
+    if (res?.structuredContent) {
+      const mp = res.structuredContent as unknown as MonitoreosPayload;
+      state.monitoreos = mp;
+      showToast(`Síntesis 1° Semestre actualizada (${synthesisCol}).`, "ok");
+    }
+  } catch (err) {
+    showToast("Error cambiando columna 1° Semestre: " + (err instanceof Error ? err.message : String(err)), "error");
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function clearMonSem1Excel(mc: MonitoreoCourse) {
+  state.busy = true;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "clear_monitoreo_sem1_excel",
+      arguments: { course_key: mc.key },
+    });
+    if (res?.structuredContent) {
+      const mp = res.structuredContent as unknown as MonitoreosPayload;
+      state.monitoreos = mp;
+      showToast("Excel de 1° Semestre quitado; puedes ingresar los datos manualmente.", "ok");
+    }
+  } catch (err) {
+    showToast("Error quitando Excel 1° Semestre: " + (err instanceof Error ? err.message : String(err)), "error");
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
 async function exportMonitoreo(mc: MonitoreoCourse) {
   const outInp = document.getElementById("monOutDirInput") as HTMLInputElement | null;
   if (outInp?.value?.trim()) state.monOutDir = outInp.value.trim();
@@ -651,7 +842,11 @@ async function exportMonitoreo(mc: MonitoreoCourse) {
   showToast("Guardando notas y exportando Monitoreo DOCX + PDF...", "info");
   render();
   try {
-    await saveMonNotes(mc, true);
+    if (state.monFormat === "anual") {
+      await saveMonAnnual(mc, true);
+    } else {
+      await saveMonNotes(mc, true);
+    }
     const res = await app.callServerTool({
       name: "export_monitoreo_docx",
       arguments: {
@@ -660,6 +855,7 @@ async function exportMonitoreo(mc: MonitoreoCourse) {
         general_min: state.params.general_min,
         pie_min: state.params.pie_min,
         require_complete: state.params.require_complete,
+        template_format: state.monFormat,
       },
     });
     const sc = res?.structuredContent as { generated?: { name: string; path: string; uri: string }[]; out_dir?: string } | undefined;
@@ -1326,46 +1522,16 @@ function renderMonitoreosTab(): string {
     return `<section class="fp-panel fp-empty">No hay cursos cargados en Monitoreos. Importa un Excel de Lirmi para comenzar.</section>`;
   }
   const mc = mp.courses.find((c) => c.key === state.selectedMonKey) || mp.courses[0];
-  if (!mc.evaluations.length) {
+  const isAnual = state.monFormat === "anual" && Boolean(mc.annual?.columns?.length);
+  if (!isAnual && !mc.evaluations.length) {
     return `<section class="fp-panel fp-empty">Este curso no registra columnas Calif en el Excel.</section>`;
   }
-  const selectedEv = mc.evaluations.find((e) => e.name === state.selectedEvalName) || mc.evaluations[0];
-  state.selectedEvalName = selectedEv.name;
-  const draft = (state.monDrafts[mc.key] && state.monDrafts[mc.key][selectedEv.name]) || {
-    oa_indicador: selectedEv.oa_indicador || "",
-    plan_remedial: selectedEv.plan_remedial || "",
-  };
   const canMsg = Boolean(state.caps?.message);
-
-  const masterStrip = mc.evaluations
-    .map((ev) => {
-      const tot = Math.max(ev.active_students, 1);
-      const pAd = (ev.counts.adecuado / tot) * 100;
-      const pEl = (ev.counts.elemental / tot) * 100;
-      const pIn = (ev.counts.insuficiente / tot) * 100;
-      const pSn = (ev.counts.sin_nota / tot) * 100;
-      const isSel = ev.name === selectedEv.name;
-      const hasNotes = Boolean((state.monDrafts[mc.key]?.[ev.name]?.oa_indicador || "").trim() || (state.monDrafts[mc.key]?.[ev.name]?.plan_remedial || "").trim());
-
-      return `
-        <button type="button" class="fp-mon-pill-card ${isSel ? "is-selected" : ""} ${ev.is_summary ? "is-summary" : ""}" data-select-eval="${esc(ev.name)}" aria-pressed="${isSel}">
-          <div class="fp-mon-pill-top">
-            <span class="fp-mon-pill-name">${esc(ev.name)}${ev.is_synthesis ? ' <span class="fp-pill fp-pill-pie">Síntesis</span>' : ""}</span>
-            <span class="fp-num fp-mon-pill-avg">x̄ ${fmtGrade(ev.average)}</span>
-          </div>
-          <div class="fp-progress-track">
-            <div class="fp-progress-ok" style="width:${pAd.toFixed(1)}%"></div>
-            <div class="fp-progress-warn" style="width:${pEl.toFixed(1)}%"></div>
-            <div class="fp-progress-bad" style="width:${pIn.toFixed(1)}%"></div>
-            <div class="fp-progress-sn" style="width:${pSn.toFixed(1)}%"></div>
-          </div>
-          <div class="fp-mon-pill-sub fp-num">
-            <span>${ev.is_synthesis ? `${ev.graded_count}/${ev.expected_count ?? ev.active_students} rinden` : `${ev.graded_count}/${ev.active_students} eval.`}</span>
-            <span>${ev.counts.insuficiente} insuf.${hasNotes ? " · Guardado" : ""}</span>
-          </div>
-        </button>`;
-    })
-    .join("");
+  const formatSwitchHtml = `
+    <div class="fp-seg" role="tablist" aria-label="Formato de monitoreo">
+      <button type="button" class="fp-seg-btn ${!isAnual ? "is-active" : ""}" data-mon-format="evaluaciones" aria-selected="${!isAnual}">Por evaluaciones</button>
+      <button type="button" class="fp-seg-btn ${isAnual ? "is-active" : ""}" data-mon-format="anual" aria-selected="${isAnual}" ${mc.annual?.columns?.length ? "" : "disabled"}>Final de año (Anual)</button>
+    </div>`;
 
   const toolsDrawer = state.showMonTools
     ? `<div id="monToolsDrawer" class="fp-mon-drawer fp-stack">
@@ -1408,6 +1574,310 @@ function renderMonitoreosTab(): string {
       ? items.map((s) => `<span class="fp-mini-student ${cls}">${esc(s.nombre)} <strong class="fp-num">${fmtGrade(s.grade)}</strong></span>`).join("")
       : '<span class="fp-muted">Sin estudiantes en esta categoría.</span>';
 
+  const generatedLinks = state.monGenerated.length
+    ? `<div class="fp-mon-generated">
+         <strong>Exportado:</strong>
+         ${state.monGenerated
+           .map((f) => `<button type="button" class="fp-btn fp-btn-ghost fp-btn-sm" data-open-uri="${esc(f.uri)}">${ICONS.external} Abrir ${esc(f.name)}</button>`)
+           .join("")}
+       </div>`
+    : "";
+
+  if (isAnual && mc.annual) {
+    const annual = mc.annual;
+    const cols = annual.columns;
+    const selectedCol = cols.find((c) => c.key === state.selectedAnnualColKey) || cols[0];
+    state.selectedAnnualColKey = selectedCol.key;
+    const ad = state.monAnnualDrafts[mc.key] || {
+      unidad_0_objetivos: annual.unidad_0_objetivos || "",
+      manual_columns: {},
+      notes: {},
+    };
+    const colNote = ad.notes[selectedCol.key] || {
+      oa_indicador: selectedCol.oa_indicador || "",
+      plan_remedial: selectedCol.plan_remedial || "",
+    };
+    const mf = ad.manual_columns[selectedCol.key] || selectedCol.manual_fields || {};
+    const yrMatch = /\b(20\d{2})\b/.exec(mc.periodo || mc.fecha || "");
+    const nextYr = yrMatch ? String(Number(yrMatch[1]) + 1) : String(new Date().getFullYear() + 1);
+
+    const annualStrip = cols
+      .map((col) => {
+        const isSel = col.key === selectedCol.key;
+        const mDraft = ad.manual_columns[col.key] || col.manual_fields || {};
+        const cAd = col.mode === "manual" ? Number(mDraft.adecuado || 0) : col.counts.adecuado;
+        const cEl = col.mode === "manual" ? Number(mDraft.elemental || 0) : col.counts.elemental;
+        const cIn = col.mode === "manual" ? Number(mDraft.insuficiente || 0) : col.counts.insuficiente;
+        const cSn = col.mode === "manual" ? Number(mDraft.sin_nota || 0) : col.counts.sin_nota;
+        const tot = Math.max(cAd + cEl + cIn + cSn, 1);
+        const avgLabel = col.mode === "manual" ? mDraft.promedio || "—" : fmtGrade(col.average);
+        const hasNotes = Boolean((ad.notes[col.key]?.oa_indicador || "").trim() || (ad.notes[col.key]?.plan_remedial || "").trim());
+
+        return `
+          <button type="button" class="fp-mon-pill-card ${isSel ? "is-selected" : ""} ${col.mode === "manual" ? "is-summary" : ""}" data-select-annual-col="${esc(col.key)}" aria-pressed="${isSel}">
+            <div class="fp-mon-pill-top">
+              <span class="fp-mon-pill-name">${esc(col.name)} <span class="fp-pill ${col.mode === "auto" ? "fp-pill-pie" : ""}">${col.mode === "auto" ? "Auto" : "Manual"}</span></span>
+              <span class="fp-num fp-mon-pill-avg">x̄ ${esc(avgLabel)}</span>
+            </div>
+            <div class="fp-progress-track">
+              <div class="fp-progress-ok" style="width:${((cAd / tot) * 100).toFixed(1)}%"></div>
+              <div class="fp-progress-warn" style="width:${((cEl / tot) * 100).toFixed(1)}%"></div>
+              <div class="fp-progress-bad" style="width:${((cIn / tot) * 100).toFixed(1)}%"></div>
+              <div class="fp-progress-sn" style="width:${((cSn / tot) * 100).toFixed(1)}%"></div>
+            </div>
+            <div class="fp-mon-pill-sub fp-num">
+              <span>${col.mode === "auto" ? (col.is_synthesis ? `${col.graded_count}/${col.expected_count ?? col.active_students} rinden` : `${col.graded_count}/${col.active_students} eval.`) : mDraft.matricula || "Ingresar datos"}</span>
+              <span>${cIn} insuf.${hasNotes ? " · Guardado" : ""}</span>
+            </div>
+          </button>`;
+      })
+      .join("");
+
+    const sem1Box =
+      selectedCol.key === "sintesis_1_sem"
+        ? `<div class="fp-mon-drawer fp-stack">
+             <div class="fp-grid-2">
+               <label class="fp-field">
+                 <span>Importar Excel Lirmi 1° Semestre (opcional, para cálculo automático de Síntesis 1° Sem.)</span>
+                 <div class="fp-inline-form">
+                   <input id="monSem1ImportInput" type="text" value="${esc(annual.sem1_imported?.source_path || "")}" placeholder="Ruta del Excel .xls/.xlsx del 1° Semestre..." class="fp-input" />
+                   <button type="button" id="btnImportMonSem1" class="fp-btn" ${state.busy ? "disabled" : ""}>Importar 1° Sem.</button>
+                 </div>
+               </label>
+               ${
+                 annual.sem1_imported
+                   ? `<div class="fp-field">
+                        <span>Columna Síntesis en 1° Semestre (${esc(annual.sem1_imported.periodo || "1° Sem.")})</span>
+                        <div class="fp-inline-form">
+                          <select id="monSem1SynSel" class="fp-select">
+                            ${annual.sem1_imported.calif_headers
+                              .map((h) => `<option value="${esc(h)}" ${h === annual.sem1_imported?.synthesis_col ? "selected" : ""}>${esc(h)}</option>`)
+                              .join("")}
+                          </select>
+                          <button type="button" id="btnClearMonSem1" class="fp-btn fp-btn-ghost fp-btn-sm" ${state.busy ? "disabled" : ""}>Quitar</button>
+                        </div>
+                      </div>`
+                   : `<div class="fp-field"><span>Modo actual</span><div class="fp-sub">Manual (puedes completar los campos abajo o importar el Excel del 1° Semestre).</div></div>`
+               }
+             </div>
+           </div>`
+        : "";
+
+    const bandMetaAnual: Record<"elemental" | "insuficiente" | "sin_nota" | "eximido", { title: string; cls: string; items: MonitoreoBandStudent[] }> = {
+      elemental: { title: `Elemental (${selectedCol.counts.elemental})`, cls: "is-warn", items: selectedCol.students_by_band.elemental },
+      insuficiente: { title: `Insuficiente (${selectedCol.counts.insuficiente})`, cls: "is-bad", items: selectedCol.students_by_band.insuficiente },
+      sin_nota: { title: `Faltó rendir (${selectedCol.counts.sin_nota})`, cls: "is-sn", items: selectedCol.students_by_band.sin_nota },
+      eximido: { title: `Eximidos — no rinden Síntesis (${selectedCol.exempted_count ?? 0})`, cls: "is-exim", items: selectedCol.exempted_students || [] },
+    };
+
+    const expandedBandAnualHtml =
+      selectedCol.mode === "auto" && state.monBandOpen && bandMetaAnual[state.monBandOpen]
+        ? `<div class="fp-mon-roster-bands">
+             <div class="fp-mon-band-head">
+               <span class="fp-roster-lbl">${esc(bandMetaAnual[state.monBandOpen].title)}</span>
+               <button type="button" id="btnCloseBandList" class="fp-btn fp-btn-ghost fp-btn-sm">Ocultar lista</button>
+             </div>
+             <div class="fp-roster-tags">${listTags(bandMetaAnual[state.monBandOpen].items, bandMetaAnual[state.monBandOpen].cls)}</div>
+           </div>`
+        : "";
+
+    const detailBody =
+      selectedCol.mode === "auto"
+        ? `<div class="fp-mon-band-grid">
+             <div class="fp-band-box is-ok">
+               <div class="fp-band-title">Adecuado (5,3–7,0)</div>
+               <div class="fp-band-val fp-num">${selectedCol.counts.adecuado}</div>
+             </div>
+             <button type="button" class="fp-band-box fp-band-btn is-warn ${state.monBandOpen === "elemental" ? "is-active" : ""}" data-toggle-band="elemental" aria-expanded="${state.monBandOpen === "elemental"}">
+               <div class="fp-band-title">Elemental (4,2–5,2)</div>
+               <div class="fp-band-val fp-num">${selectedCol.counts.elemental} <span class="fp-band-hint">Ver</span></div>
+             </button>
+             <button type="button" class="fp-band-btn fp-band-box is-bad ${state.monBandOpen === "insuficiente" ? "is-active" : ""}" data-toggle-band="insuficiente" aria-expanded="${state.monBandOpen === "insuficiente"}">
+               <div class="fp-band-title">Insuficiente (1,0–4,1)</div>
+               <div class="fp-band-val fp-num">${selectedCol.counts.insuficiente} <span class="fp-band-hint">Ver</span></div>
+             </button>
+             <button type="button" class="fp-band-btn fp-band-box is-sn ${state.monBandOpen === "sin_nota" ? "is-active" : ""}" data-toggle-band="sin_nota" aria-expanded="${state.monBandOpen === "sin_nota"}">
+               <div class="fp-band-title">Faltó rendir</div>
+               <div class="fp-band-val fp-num">${selectedCol.counts.sin_nota} <span class="fp-band-hint">Ver</span></div>
+             </button>
+             ${
+               selectedCol.is_synthesis
+                 ? `<button type="button" class="fp-band-btn fp-band-box is-exim ${state.monBandOpen === "eximido" ? "is-active" : ""}" data-toggle-band="eximido" aria-expanded="${state.monBandOpen === "eximido"}">
+                      <div class="fp-band-title">Eximidos (no rinden)</div>
+                      <div class="fp-band-val fp-num">${selectedCol.exempted_count ?? 0} <span class="fp-band-hint">Ver</span></div>
+                    </button>`
+                 : ""
+             }
+           </div>
+           ${expandedBandAnualHtml}`
+        : `<div class="fp-stack">
+             <div class="fp-grid-2">
+               <label class="fp-field">
+                 <span>Matrícula (ej. 34/35)</span>
+                 <input type="text" class="fp-input" data-anual-manual="matricula" value="${esc(mf.matricula || "")}" placeholder="Ej: 34/34" />
+               </label>
+               <label class="fp-field">
+                 <span>Promedio (ej. 5,3)</span>
+                 <input type="text" class="fp-input" data-anual-manual="promedio" value="${esc(mf.promedio || "")}" placeholder="Ej: 5,4" />
+               </label>
+               ${
+                 selectedCol.key === "sintesis_1_sem"
+                   ? `<label class="fp-field">
+                        <span>Eximidos</span>
+                        <input type="text" class="fp-input" data-anual-manual="eximidos" value="${esc(mf.eximidos || "")}" placeholder="Ej: 12" />
+                      </label>
+                      <label class="fp-field">
+                        <span>Rinden</span>
+                        <input type="text" class="fp-input" data-anual-manual="rinden" value="${esc(mf.rinden || "")}" placeholder="Ej: 22" />
+                      </label>`
+                   : ""
+               }
+             </div>
+             <div class="fp-mon-band-grid">
+               <label class="fp-field">
+                 <span>Cant. Adecuado (5,3–7,0)</span>
+                 <input type="number" min="0" class="fp-input" data-anual-manual="adecuado" value="${esc(mf.adecuado || "")}" />
+               </label>
+               <label class="fp-field">
+                 <span>Cant. Elemental (4,2–5,2)</span>
+                 <input type="number" min="0" class="fp-input" data-anual-manual="elemental" value="${esc(mf.elemental || "")}" />
+               </label>
+               <label class="fp-field">
+                 <span>Cant. Insuficiente (1,0–4,1)</span>
+                 <input type="number" min="0" class="fp-input" data-anual-manual="insuficiente" value="${esc(mf.insuficiente || "")}" />
+               </label>
+               <label class="fp-field">
+                 <span>Cant. Faltó rendir</span>
+                 <input type="number" min="0" class="fp-input" data-anual-manual="sin_nota" value="${esc(mf.sin_nota || "")}" />
+               </label>
+             </div>
+             <div class="fp-grid-2">
+               <label class="fp-field">
+                 <span>Nombres y notas Elemental (uno por línea)</span>
+                 <textarea rows="3" class="fp-textarea" data-anual-manual="elemental_nombres" placeholder="Ej: Pérez Juan 4,8">${esc(mf.elemental_nombres || "")}</textarea>
+               </label>
+               <label class="fp-field">
+                 <span>Nombres y notas Insuficiente (uno por línea)</span>
+                 <textarea rows="3" class="fp-textarea" data-anual-manual="insuficiente_nombres" placeholder="Ej: Soto Ana 3,5">${esc(mf.insuficiente_nombres || "")}</textarea>
+               </label>
+             </div>
+             <label class="fp-field">
+               <span>Faltó rendir — nombres (uno por línea)</span>
+               <textarea rows="2" class="fp-textarea" data-anual-manual="sin_nota_nombres" placeholder="Dejar en blanco si rindieron todos...">${esc(mf.sin_nota_nombres || "")}</textarea>
+             </label>
+           </div>`;
+
+    return `
+      <div class="fp-stack">
+        <section class="fp-panel fp-stack">
+          <div class="fp-toolbar" style="margin-bottom:0">
+            <select id="monCourseSel" class="fp-select" aria-label="Curso para Monitoreo" style="flex:1; min-width:220px">
+              ${mp.courses
+                .map(
+                  (c) =>
+                    `<option value="${esc(c.key)}" ${c.key === mc.key ? "selected" : ""}>${esc(c.curso)} — ${esc(c.asignatura)} (${c.periodo || "2026"})${c.is_custom ? " [Importado]" : ""}</option>`,
+                )
+                .join("")}
+            </select>
+            ${formatSwitchHtml}
+            <div class="fp-chip-group">
+              ${mc.is_custom ? `<button type="button" id="btnToggleWithdrawn" class="fp-btn fp-btn-sm">${state.showWithdrawnDrawer ? "Ocultar Retirados" : `Retirados (${mc.withdrawn_students_count})`}</button>` : ""}
+              <button type="button" id="btnToggleMonTools" class="fp-btn fp-btn-sm ${state.showMonTools ? "is-open" : ""}" aria-expanded="${state.showMonTools}">
+                ${ICONS.sliders} Importar / Carpeta
+              </button>
+            </div>
+          </div>
+
+          ${toolsDrawer}
+          ${withdrawnPanel}
+
+          <div class="fp-mon-meta">
+            <span><strong>Docente:</strong> ${esc(mc.profesor || "No especificado")}</span>
+            <span><strong>Periodo:</strong> ${esc(mc.periodo || "—")}</span>
+            <span><strong>Activos:</strong> ${mc.active_students}</span>
+            <span><strong>Retirados:</strong> ${mc.withdrawn_students_count}</span>
+            <span><strong>Prom. Final Curso:</strong> <span class="fp-num">x̄ ${fmtGrade(annual.promedio_final_curso)}</span></span>
+          </div>
+
+          <div class="fp-mon-master-strip" role="tablist" aria-label="Columnas del Monitoreo Anual">
+            ${annualStrip}
+          </div>
+        </section>
+
+        <section class="fp-panel fp-stack">
+          <div class="fp-mon-detail-head">
+            <div>
+              <h2 class="fp-panel-title" style="margin:0">${esc(selectedCol.name)} — Formato Final de Año</h2>
+              <div class="fp-sub">${selectedCol.mode === "auto" ? `Calculado automáticamente · Promedio ${fmtGrade(selectedCol.average)}` : "Ingreso manual (o importa Excel 1° Semestre)"}${state.monDirty ? ' · <span class="fp-text-warn">Cambios sin guardar</span>' : ""}</div>
+            </div>
+            <div class="fp-chip-group">
+              <button type="button" id="btnSaveMonAnnual" class="fp-btn fp-btn-sm" ${state.busy ? "disabled" : ""}>${ICONS.save} Guardar</button>
+              ${canMsg ? `<button type="button" id="btnSuggestMonAI" class="fp-btn fp-btn-sm">${ICONS.sparkles} Sugerir con IA</button>` : ""}
+              <button type="button" id="btnExportMon" class="fp-btn fp-btn-primary fp-btn-sm" ${state.busy ? "disabled" : ""}>${ICONS.file} Exportar Anual DOCX + PDF</button>
+            </div>
+          </div>
+
+          ${sem1Box}
+          ${detailBody}
+
+          <div class="fp-grid-2">
+            <label class="fp-field">
+              <span>OA / Indicadores menos logrados (75% hacia abajo)</span>
+              <textarea id="monAnualOaInput" rows="3" class="fp-textarea" placeholder="Dejar en blanco o escribir OA/indicador...">${esc(colNote.oa_indicador)}</textarea>
+            </label>
+            <label class="fp-field">
+              <span>Plan remedial (Recuperación de aprendizajes / ¿Cuándo?)</span>
+              <textarea id="monAnualRemInput" rows="3" class="fp-textarea" placeholder="Dejar en blanco o escribir acciones y fechas...">${esc(colNote.plan_remedial)}</textarea>
+            </label>
+          </div>
+
+          <label class="fp-field">
+            <span>¿Qué objetivos necesito reforzar en Unidad 0 (${esc(nextYr)})?</span>
+            <textarea id="monUnidad0Input" rows="2" class="fp-textarea" placeholder="Objetivos prioritarios para reforzar al inicio del próximo año...">${esc(ad.unidad_0_objetivos)}</textarea>
+          </label>
+
+          ${generatedLinks}
+        </section>
+      </div>`;
+  }
+
+  const selectedEv = mc.evaluations.find((e) => e.name === state.selectedEvalName) || mc.evaluations[0];
+  state.selectedEvalName = selectedEv.name;
+  const draft = (state.monDrafts[mc.key] && state.monDrafts[mc.key][selectedEv.name]) || {
+    oa_indicador: selectedEv.oa_indicador || "",
+    plan_remedial: selectedEv.plan_remedial || "",
+  };
+
+  const masterStrip = mc.evaluations
+    .map((ev) => {
+      const tot = Math.max(ev.active_students, 1);
+      const pAd = (ev.counts.adecuado / tot) * 100;
+      const pEl = (ev.counts.elemental / tot) * 100;
+      const pIn = (ev.counts.insuficiente / tot) * 100;
+      const pSn = (ev.counts.sin_nota / tot) * 100;
+      const isSel = ev.name === selectedEv.name;
+      const hasNotes = Boolean((state.monDrafts[mc.key]?.[ev.name]?.oa_indicador || "").trim() || (state.monDrafts[mc.key]?.[ev.name]?.plan_remedial || "").trim());
+
+      return `
+        <button type="button" class="fp-mon-pill-card ${isSel ? "is-selected" : ""} ${ev.is_summary ? "is-summary" : ""}" data-select-eval="${esc(ev.name)}" aria-pressed="${isSel}">
+          <div class="fp-mon-pill-top">
+            <span class="fp-mon-pill-name">${esc(ev.name)}${ev.is_synthesis ? ' <span class="fp-pill fp-pill-pie">Síntesis</span>' : ""}</span>
+            <span class="fp-num fp-mon-pill-avg">x̄ ${fmtGrade(ev.average)}</span>
+          </div>
+          <div class="fp-progress-track">
+            <div class="fp-progress-ok" style="width:${pAd.toFixed(1)}%"></div>
+            <div class="fp-progress-warn" style="width:${pEl.toFixed(1)}%"></div>
+            <div class="fp-progress-bad" style="width:${pIn.toFixed(1)}%"></div>
+            <div class="fp-progress-sn" style="width:${pSn.toFixed(1)}%"></div>
+          </div>
+          <div class="fp-mon-pill-sub fp-num">
+            <span>${ev.is_synthesis ? `${ev.graded_count}/${ev.expected_count ?? ev.active_students} rinden` : `${ev.graded_count}/${ev.active_students} eval.`}</span>
+            <span>${ev.counts.insuficiente} insuf.${hasNotes ? " · Guardado" : ""}</span>
+          </div>
+        </button>`;
+    })
+    .join("");
+
   const bandMeta: Record<"elemental" | "insuficiente" | "sin_nota" | "eximido", { title: string; cls: string; items: MonitoreoBandStudent[] }> = {
     elemental: { title: `Elemental (${selectedEv.counts.elemental})`, cls: "is-warn", items: selectedEv.students_by_band.elemental },
     insuficiente: { title: `Insuficiente (${selectedEv.counts.insuficiente})`, cls: "is-bad", items: selectedEv.students_by_band.insuficiente },
@@ -1426,15 +1896,6 @@ function renderMonitoreosTab(): string {
          </div>`
       : "";
 
-  const generatedLinks = state.monGenerated.length
-    ? `<div class="fp-mon-generated">
-         <strong>Exportado:</strong>
-         ${state.monGenerated
-           .map((f) => `<button type="button" class="fp-btn fp-btn-ghost fp-btn-sm" data-open-uri="${esc(f.uri)}">${ICONS.external} Abrir ${esc(f.name)}</button>`)
-           .join("")}
-       </div>`
-    : "";
-
   return `
     <div class="fp-stack">
       <section class="fp-panel fp-stack">
@@ -1447,6 +1908,7 @@ function renderMonitoreosTab(): string {
               )
               .join("")}
           </select>
+          ${formatSwitchHtml}
           <div class="fp-chip-group">
             ${mc.is_custom ? `<button type="button" id="btnToggleWithdrawn" class="fp-btn fp-btn-sm">${state.showWithdrawnDrawer ? "Ocultar Retirados" : `Retirados (${mc.withdrawn_students_count})`}</button>` : ""}
             <button type="button" id="btnToggleMonTools" class="fp-btn fp-btn-sm ${state.showMonTools ? "is-open" : ""}" aria-expanded="${state.showMonTools}">
@@ -3469,10 +3931,78 @@ function bindEvents() {
   document.getElementById("monCourseSel")?.addEventListener("change", (e) => {
     state.selectedMonKey = (e.target as HTMLSelectElement).value;
     state.selectedEvalName = "";
+    state.selectedAnnualColKey = "";
     state.monBandOpen = null;
     state.showWithdrawnDrawer = false;
     state.monGenerated = [];
     render();
+  });
+  document.querySelectorAll<HTMLElement>("[data-mon-format]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const fmt = btn.dataset.monFormat as "evaluaciones" | "anual";
+      if (fmt && fmt !== state.monFormat) {
+        state.monFormat = fmt;
+        state.monBandOpen = null;
+        state.monGenerated = [];
+        render();
+      }
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-select-annual-col]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.selectedAnnualColKey = btn.dataset.selectAnnualCol || "";
+      state.monBandOpen = null;
+      render();
+    });
+  });
+  const ensureAnnualDraft = (courseKey: string) => {
+    if (!state.monAnnualDrafts[courseKey]) {
+      state.monAnnualDrafts[courseKey] = { unidad_0_objetivos: "", manual_columns: {}, notes: {} };
+    }
+    return state.monAnnualDrafts[courseKey];
+  };
+  document.getElementById("monAnualOaInput")?.addEventListener("input", (e) => {
+    if (!mc) return;
+    const ad = ensureAnnualDraft(mc.key);
+    if (!ad.notes[state.selectedAnnualColKey]) ad.notes[state.selectedAnnualColKey] = { oa_indicador: "", plan_remedial: "" };
+    ad.notes[state.selectedAnnualColKey].oa_indicador = (e.target as HTMLTextAreaElement).value;
+    state.monDirty = true;
+  });
+  document.getElementById("monAnualRemInput")?.addEventListener("input", (e) => {
+    if (!mc) return;
+    const ad = ensureAnnualDraft(mc.key);
+    if (!ad.notes[state.selectedAnnualColKey]) ad.notes[state.selectedAnnualColKey] = { oa_indicador: "", plan_remedial: "" };
+    ad.notes[state.selectedAnnualColKey].plan_remedial = (e.target as HTMLTextAreaElement).value;
+    state.monDirty = true;
+  });
+  document.getElementById("monUnidad0Input")?.addEventListener("input", (e) => {
+    if (!mc) return;
+    const ad = ensureAnnualDraft(mc.key);
+    ad.unidad_0_objetivos = (e.target as HTMLTextAreaElement).value;
+    state.monDirty = true;
+  });
+  document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[data-anual-manual]").forEach((el) => {
+    el.addEventListener("input", () => {
+      if (!mc) return;
+      const field = el.dataset.anualManual;
+      if (!field) return;
+      const ad = ensureAnnualDraft(mc.key);
+      if (!ad.manual_columns[state.selectedAnnualColKey]) ad.manual_columns[state.selectedAnnualColKey] = {};
+      ad.manual_columns[state.selectedAnnualColKey][field] = el.value;
+      state.monDirty = true;
+    });
+  });
+  document.getElementById("btnSaveMonAnnual")?.addEventListener("click", () => {
+    if (mc) saveMonAnnual(mc);
+  });
+  document.getElementById("btnImportMonSem1")?.addEventListener("click", () => {
+    if (mc) importMonSem1Excel(mc);
+  });
+  document.getElementById("monSem1SynSel")?.addEventListener("change", (e) => {
+    if (mc) setMonSem1Synthesis(mc, (e.target as HTMLSelectElement).value);
+  });
+  document.getElementById("btnClearMonSem1")?.addEventListener("click", () => {
+    if (mc) clearMonSem1Excel(mc);
   });
   document.getElementById("btnToggleMonTools")?.addEventListener("click", () => {
     state.showMonTools = !state.showMonTools;
@@ -3542,6 +4072,13 @@ function bindEvents() {
   });
   document.getElementById("btnSuggestMonAI")?.addEventListener("click", () => {
     if (!mc) return;
+    if (state.monFormat === "anual" && mc.annual) {
+      const col = mc.annual.columns.find((c) => c.key === state.selectedAnnualColKey) || mc.annual.columns[0];
+      sendToAgent(
+        `Para ${col.name} del Monitoreo Anual de ${mc.curso} en ${mc.asignatura} (${mc.periodo}) [prom ${fmtGrade(col.average)}, ${col.counts.insuficiente} insuficientes, ${col.counts.elemental} elementales], sugiéreme OA/indicadores menos logrados, plan remedial breve y objetivos para Unidad 0.`,
+      );
+      return;
+    }
     const ev = mc.evaluations.find((e) => e.name === state.selectedEvalName) || mc.evaluations[0];
     sendToAgent(
       `Para ${ev.name} del Monitoreo de ${mc.curso} en ${mc.asignatura} (${mc.periodo}) [prom ${fmtGrade(ev.average)}, ${ev.counts.insuficiente} insuficientes, ${ev.counts.elemental} elementales], sugiéreme OA/indicadores menos logrados y un plan remedial breve.`,
