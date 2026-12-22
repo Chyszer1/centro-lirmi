@@ -1112,6 +1112,117 @@ class CentroLirmiTests(unittest.TestCase):
         self.assertIn("Reforzar resolución de problemas", xml)
         self.assertIn("OA 1 inicial", xml)
 
+        # Verify optional hiding of Diagnóstico and Unidad 0
+        with mock.patch.object(app_server, "DATA_DIR", str(self.data_dir)):
+            res_hidden = save_annual_fn(
+                course_key=course_key,
+                include_diagnostico=False,
+                include_unidad_0=False,
+            ).structuredContent
+            self.assertEqual([c["key"] for c in res_hidden["courses"][0]["annual"]["columns"]], ["prom_1_sem", "prom_2_sem", "sintesis_1_sem", "sintesis_2_sem", "prom_anual"])
+            with mock.patch("app_paths.find_libreoffice", return_value=None):
+                exp2 = export_fn(course_key=course_key, out_dir=str(out_dir), template_format="anual").structuredContent
+        with zipfile.ZipFile(Path(exp2["generated"][0]["path"]), "r") as zf:
+            xml2 = zf.read("word/document.xml").decode("utf-8")
+        self.assertNotIn("DIAGNÓSTICO LIRMI", xml2)
+        self.assertNotIn("UNIDAD 0", xml2)
+
+    def test_cdp_sync_auto_downloads_sem1_for_annual_synthesis(self) -> None:
+        fake_info = {
+            "status": "READY",
+            "user_id": 1,
+            "periodo_id": 2,
+            "asignatura_id": 5,
+            "asignatura_name": "Lenguaje",
+            "asignaturas": [{"id": 5, "nombre": "Lenguaje"}],
+            "periodos": [{"id": 1, "nombre": "PRIMER SEMESTRE"}, {"id": 2, "nombre": "SEGUNDO SEMESTRE"}],
+            "cursos": [("3° Básico A", 101)],
+            "cookies": [],
+            "api_token": "",
+            "csrf_token": "",
+        }
+
+        class _Resp:
+            def __init__(self, status_code: int, content: bytes, url: str = "https://libro.lirmi.com/ok"):
+                self.status_code = status_code
+                self.content = content
+                self.url = url
+
+        def fake_get(url, **_kwargs):
+            if "periodoId=1" in url:
+                return _Resp(200, b"SEM1_XLS_" * 200)
+            return _Resp(200, b"SEM2_XLS_" * 200)
+
+        def _fake_run(coro):
+            coro.close()
+            return fake_info
+
+        sem2_payload = {
+            "updated_at": "22-12-2026",
+            "subject": "Lenguaje",
+            "periodo": "SEGUNDO SEMESTRE - 2026",
+            "teacher_name": "Docente Prueba",
+            "courses": [
+                {
+                    "course": {"idx": 1, "grupo_id": 101, "name": "3° Básico A", "short": "3° Básico", "xls": "Resumen_01_101.xls"},
+                    "calif_headers": ["Calif 1", "Calif 2"],
+                    "students": [
+                        {
+                            "n_lista": 1,
+                            "nombre": "ESTUDIANTE UNO PRUEBA",
+                            "x1": 6.4,
+                            "grades": {"Calif 1": 6.5, "Calif 2": None},
+                            "missing": ["Calif 2"],
+                            "x2": 6.5,
+                            "xf": 6.5,
+                            "retirado": False,
+                            "pie_dom": False,
+                            "pie_pdf": True,
+                        }
+                    ],
+                }
+            ],
+        }
+
+        sem1_parsed = {
+            "key": "custom::3 basico a::lenguaje::primer semestre",
+            "source_path": "sem1.xls",
+            "curso": "3° Básico A",
+            "asignatura": "Lenguaje",
+            "profesor": "Docente Prueba",
+            "periodo": "PRIMER SEMESTRE - 2026",
+            "fecha": "15/07/2026",
+            "calif_headers": ["Calif 1", "Calif 2"],
+            "students": [
+                {
+                    "n_lista": 1,
+                    "nombre": "ESTUDIANTE UNO PRUEBA",
+                    "grades": {"Calif 1": 6.1, "Calif 2": None},
+                    "x1": 6.1,
+                    "x2": None,
+                    "xf": None,
+                    "retirado": False,
+                }
+            ],
+        }
+
+        with (
+            mock.patch.object(lirmi_cdp_sync, "_resolve_cdp_url", return_value="http://127.0.0.1:9333"),
+            mock.patch.object(lirmi_cdp_sync.asyncio, "run", side_effect=_fake_run),
+            mock.patch.object(lirmi_cdp_sync.requests.Session, "get", side_effect=fake_get),
+            mock.patch.object(engine, "parse_xls_folder", return_value=sem2_payload),
+            mock.patch.object(monitoreo_engine, "parse_lirmi_excel_any_subject", return_value=sem1_parsed),
+        ):
+            res = lirmi_cdp_sync.sync_all_courses_cdp(str(self.data_dir), asignatura_query="Lenguaje")
+
+        self.assertEqual(res["status"], "OK")
+        self.assertEqual(res["sem1_synced_count"], 1)
+        mon = monitoreo_engine.get_all_monitoreos(str(self.data_dir))
+        by_k = {c["key"]: c for c in mon["courses"][0]["annual"]["columns"]}
+        self.assertEqual(by_k["sintesis_1_sem"]["mode"], "auto")
+        # Student has 6.1 and pie_pdf=True propagated from Sem 2 -> exempted (>= 6.0)
+        self.assertEqual(by_k["sintesis_1_sem"]["exempted_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

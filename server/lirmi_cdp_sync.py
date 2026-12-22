@@ -20,6 +20,7 @@ import websockets
 
 import app_paths
 import engine
+import monitoreo_engine
 
 CDP_PORT = 9333
 LEGACY_CDP_PORT = 9222
@@ -597,12 +598,78 @@ def sync_all_courses_cdp(
             if s.get("retirado")
         )
 
+        # Best-effort companion sync of 1st Semester XLS when syncing 2nd Semester so Annual Monitoreo has Síntesis 1° Sem. automatically
+        sem1_synced_count = 0
+        sem1_periodo_id = None
+        for p in info.get("periodos", []):
+            p_norm_i = engine.norm_name(p.get("nombre") or "")
+            if ("PRIMER" in p_norm_i or "1ER" in p_norm_i or "1°" in p_norm_i) and int(p["id"]) != resolved_periodo_id:
+                sem1_periodo_id = int(p["id"])
+                break
+        if sem1_periodo_id is not None:
+            sem1_tmp = os.path.join(data_dir, f"cdp_sem1_tmp_{uuid.uuid4().hex[:8]}")
+            os.makedirs(sem1_tmp, exist_ok=True)
+            try:
+                def download_sem1_one(item):
+                    idx_s, (cname_s, gid_s) = item
+                    u_s = (
+                        "https://libro.lirmi.com/docs/resumenexcel/download"
+                        f"?grupoId={gid_s}&grupoType=cursos&asignaturaId={resolved_asig_id}"
+                        f"&periodoId={sem1_periodo_id}&userId={user_id}&tipo_evaluacion_id=1"
+                    )
+                    try:
+                        r_s = session.get(u_s, headers=headers, timeout=35, allow_redirects=True)
+                    except requests.RequestException:
+                        return None
+                    if r_s.status_code != 200 or len(r_s.content) < 1000 or b"<html" in r_s.content[:250].lower() or "login.lirmi.com" in r_s.url:
+                        return None
+                    out_s = os.path.join(sem1_tmp, f"Resumen_S1_{idx_s:02d}_{gid_s}.xls")
+                    with open(out_s, "wb") as fs:
+                        fs.write(r_s.content)
+                    return (cname_s, out_s)
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+                    s1_results = list(pool.map(download_sem1_one, enumerate(info["cursos"], 1)))
+
+                course_by_norm = {
+                    engine.norm_name(c_item["course"]["name"]): c_item
+                    for c_item in payload.get("courses", [])
+                }
+                sem1_by_key = {}
+                for res_item in s1_results:
+                    if not res_item:
+                        continue
+                    cname_s, xls_s = res_item
+                    try:
+                        parsed_s1 = monitoreo_engine.parse_lirmi_excel_any_subject(xls_s)
+                    except Exception:
+                        continue
+                    matched_c = course_by_norm.get(engine.norm_name(parsed_s1.get("curso") or cname_s)) or course_by_norm.get(engine.norm_name(cname_s))
+                    if matched_c:
+                        monitoreo_engine._merge_sem1_roster_flags(parsed_s1, matched_c.get("students", []))
+                        target_key = f"sync::{matched_c['course']['name']}"
+                    else:
+                        target_key = f"sync::{parsed_s1.get('curso') or cname_s}"
+                    syn_s1 = engine.resolve_synthesis_col(parsed_s1, subject=parsed_s1.get("asignatura"))
+                    if not syn_s1 and parsed_s1.get("calif_headers"):
+                        syn_s1 = parsed_s1["calif_headers"][-1]
+                    parsed_s1["selected_synthesis_col"] = syn_s1
+                    sem1_by_key[target_key] = parsed_s1
+                if sem1_by_key:
+                    monitoreo_engine.save_annual_sem1_sources_bulk(data_dir, sem1_by_key)
+                    sem1_synced_count = len(sem1_by_key)
+            except Exception:
+                pass
+            finally:
+                shutil.rmtree(sem1_tmp, ignore_errors=True)
+
         elapsed = round(time.perf_counter() - t0, 1)
         return {
             "status": "OK",
             "partial": bool(skipped),
             "elapsed_sec": elapsed,
             "downloaded": len(ok_results),
+            "sem1_synced_count": sem1_synced_count,
             "expected": len(info["cursos"]),
             "skipped": skipped,
             "pie_count": pie_count,

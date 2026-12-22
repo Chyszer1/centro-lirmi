@@ -128,11 +128,43 @@ def save_annual_store(data_dir, annual_map):
     return annual_map
 
 
-def save_annual_course_config(data_dir, course_key, unidad_0_objetivos=None, manual_columns=None, eval_notes=None):
+def _merge_sem1_roster_flags(parsed, ref_students):
+    if not ref_students:
+        return parsed
+    by_nl = {}
+    by_name = {}
+    for rs in ref_students:
+        if rs.get("n_lista") is not None:
+            by_nl[int(rs["n_lista"])] = rs
+        nm = engine.norm_name(rs.get("nombre") or "")
+        if nm:
+            by_name[nm] = rs
+    for st in parsed.get("students", []):
+        ref = by_name.get(engine.norm_name(st.get("nombre") or "")) or by_nl.get(st.get("n_lista"))
+        if ref:
+            st["pie_pdf"] = bool(ref.get("pie_pdf"))
+            if ref.get("retirado"):
+                st["retirado"] = True
+    return parsed
+
+
+def save_annual_course_config(
+    data_dir,
+    course_key,
+    unidad_0_objetivos=None,
+    manual_columns=None,
+    eval_notes=None,
+    include_diagnostico=None,
+    include_unidad_0=None,
+):
     all_annual = load_annual_data(data_dir)
     entry = dict(all_annual.get(course_key) or {})
     if unidad_0_objetivos is not None:
         entry["unidad_0_objetivos"] = str(unidad_0_objetivos)
+    if include_diagnostico is not None:
+        entry["include_diagnostico"] = bool(include_diagnostico)
+    if include_unidad_0 is not None:
+        entry["include_unidad_0"] = bool(include_unidad_0)
     if manual_columns is not None and isinstance(manual_columns, dict):
         cur_manual = dict(entry.get("manual_columns") or {})
         for col_k, col_v in manual_columns.items():
@@ -155,8 +187,29 @@ def save_annual_course_config(data_dir, course_key, unidad_0_objetivos=None, man
     return all_annual
 
 
+def save_annual_sem1_sources_bulk(data_dir, sem1_by_course_key):
+    if not sem1_by_course_key:
+        return load_annual_data(data_dir)
+    all_annual = load_annual_data(data_dir)
+    for course_key, parsed in sem1_by_course_key.items():
+        if not isinstance(parsed, dict):
+            continue
+        entry = dict(all_annual.get(course_key) or {})
+        entry["sem1_source"] = parsed
+        all_annual[course_key] = entry
+    return save_annual_store(data_dir, all_annual)
+
+
 def import_annual_sem1_excel(data_dir, course_key, xls_path, synthesis_col=None, general_min=6.3, pie_min=6.0):
     parsed = parse_lirmi_excel_any_subject(xls_path)
+    dataset = engine.load_dataset(data_dir)
+    target_cname = course_key.split("::", 1)[1] if "::" in course_key else course_key
+    norm_target = engine.norm_name(target_cname)
+    for c_data in dataset.get("courses", []):
+        if engine.norm_name(c_data.get("course", {}).get("name") or "") == norm_target:
+            _merge_sem1_roster_flags(parsed, c_data.get("students", []))
+            break
+
     syn_col = synthesis_col if synthesis_col in parsed.get("calif_headers", []) else None
     if not syn_col:
         syn_col = engine.resolve_synthesis_col(
@@ -555,11 +608,19 @@ def _build_course_annual_monitoreo(src, active, evaluations, syn_col, course_not
         e_xf = _build_eval_entry(6, "Prom. Final (x̄F)", active, lambda s: s.get("xf"), course_notes, is_summary=True)
     col_xf = _wrap_auto_annual_entry("prom_anual", "PROMEDIO ANUAL", e_xf, course_notes, fallback_note_key="Prom. Final (x̄F)")
 
+    include_diag = bool(annual_entry.get("include_diagnostico", True))
+    include_u0 = bool(annual_entry.get("include_unidad_0", True))
+    cols = [col_x1, col_x2, col_s1, col_s2, col_xf]
+    if include_diag:
+        cols.insert(0, col_diag)
+
     return {
         "promedio_final_curso": col_xf["average"],
         "unidad_0_objetivos": str(annual_entry.get("unidad_0_objetivos") or ""),
+        "include_diagnostico": include_diag,
+        "include_unidad_0": include_u0,
         "sem1_imported": sem1_meta,
-        "columns": [col_diag, col_x1, col_x2, col_s1, col_s2, col_xf],
+        "columns": cols,
     }
 
 
@@ -896,7 +957,11 @@ def generate_monitoreo_anual_docx(course_mon, out_dir, data_dir):
             return txt
         return f"CANTIDAD: {cnt}\nNOMBRES Y NOTAS:\n{names}".rstrip()
 
-    widths = [1413, 2551, 2268, 2127, 2551, 2693, 1985]
+    if len(cols) == 6:
+        widths = [1413, 2551, 2268, 2127, 2551, 2693, 1985]
+    else:
+        col_w = int((15588 - 1413) / max(len(cols), 1))
+        widths = [1413] + [col_w] * len(cols)
     rows = [
         _row(["NIVELES DE LOGRO"] + [_col_hdr(c) for c in cols], widths, bold=True, shade=True, size=16, fill="D9E2F3"),
         _row(["NIVEL ADECUADO\n76% a 100%\n5.3 a 7.0"] + [f"CANTIDAD:\n{c['counts']['adecuado']}" for c in cols], widths, bold=True, size=16, first_col_fill="BFBFBF"),
@@ -922,16 +987,21 @@ def generate_monitoreo_anual_docx(course_mon, out_dir, data_dir):
     ]
     hdr_table = _table(hdr_rows, hdr_widths, borderless=True)
 
+    include_u0 = bool(annual.get("include_unidad_0", True))
     u0_txt = (annual.get("unidad_0_objetivos") or "").strip()
     u0_widths = [2268, 13320]
-    u0_table = _table(
-        [
-            "<w:tr>"
-            + _cell(f"¿QUÉ OBJETIVOS NECESITO REFORZAR EN UNIDAD 0 ({next_yr})?", u0_widths[0], True, True, False, 16, fill="BFBFBF")
-            + _cell(u0_txt, u0_widths[1], False, False, False, 16)
-            + "</w:tr>"
-        ],
-        u0_widths,
+    u0_table = (
+        _table(
+            [
+                "<w:tr>"
+                + _cell(f"¿QUÉ OBJETIVOS NECESITO REFORZAR EN UNIDAD 0 ({next_yr})?", u0_widths[0], True, True, False, 16, fill="BFBFBF")
+                + _cell(u0_txt, u0_widths[1], False, False, False, 16)
+                + "</w:tr>"
+            ],
+            u0_widths,
+        )
+        if include_u0
+        else ""
     )
 
     sect_pr = '<w:sectPr><w:pgSz w:w="18722" w:h="12242" w:orient="landscape"/><w:pgMar w:top="567" w:right="1134" w:bottom="425" w:left="1134" w:header="709" w:footer="709" w:gutter="0"/></w:sectPr>'
@@ -945,7 +1015,8 @@ def generate_monitoreo_anual_docx(course_mon, out_dir, data_dir):
             + f'<w:r><w:rPr><w:b/><w:i/><w:u w:val="double"/><w:sz w:val="26"/><w:szCs w:val="28"/></w:rPr><w:t>MONITOREO ANUAL {escape(yr)}.</w:t></w:r></w:p>'
         )
         spacer = "<w:p/>"
-        return title_p + hdr_table + spacer + _table(rows, widths) + spacer + u0_table + sect_pr
+        u0_block = (spacer + u0_table) if u0_table else ""
+        return title_p + hdr_table + spacer + _table(rows, widths) + u0_block + sect_pr
 
     _write_docx_from_template(template_path, out_docx, _build_body)
     pdf_path = engine.convert_to_pdf(str(out_docx), out_dir, os.path.join(data_dir, "lo_profile"))

@@ -153,6 +153,8 @@ interface MonitoreoAnnualCol {
 interface MonitoreoAnnualData {
   promedio_final_curso: number | null;
   unidad_0_objetivos: string;
+  include_diagnostico: boolean;
+  include_unidad_0: boolean;
   sem1_imported: {
     source_path: string;
     curso: string;
@@ -417,6 +419,8 @@ const state = {
     string,
     {
       unidad_0_objetivos: string;
+      include_diagnostico: boolean;
+      include_unidad_0: boolean;
       manual_columns: Record<string, Record<string, string>>;
       notes: Record<string, { oa_indicador: string; plan_remedial: string }>;
     }
@@ -528,6 +532,8 @@ function syncMonDrafts(mp: MonitoreosPayload) {
       if (!state.monAnnualDrafts[c.key]) {
         state.monAnnualDrafts[c.key] = {
           unidad_0_objetivos: c.annual.unidad_0_objetivos || "",
+          include_diagnostico: c.annual.include_diagnostico !== false,
+          include_unidad_0: c.annual.include_unidad_0 !== false,
           manual_columns: {},
           notes: {},
         };
@@ -536,6 +542,8 @@ function syncMonDrafts(mp: MonitoreosPayload) {
       if (!ad.unidad_0_objetivos && c.annual.unidad_0_objetivos) {
         ad.unidad_0_objetivos = c.annual.unidad_0_objetivos;
       }
+      ad.include_diagnostico = c.annual.include_diagnostico !== false;
+      ad.include_unidad_0 = c.annual.include_unidad_0 !== false;
       for (const col of c.annual.columns) {
         if (!ad.notes[col.key]) {
           ad.notes[col.key] = {
@@ -724,6 +732,8 @@ async function saveMonNotes(mc: MonitoreoCourse, silent = false) {
 async function saveMonAnnual(mc: MonitoreoCourse, silent = false) {
   const ad = state.monAnnualDrafts[mc.key] || {
     unidad_0_objetivos: mc.annual?.unidad_0_objetivos || "",
+    include_diagnostico: mc.annual?.include_diagnostico !== false,
+    include_unidad_0: mc.annual?.include_unidad_0 !== false,
     manual_columns: {},
     notes: {},
   };
@@ -742,10 +752,13 @@ async function saveMonAnnual(mc: MonitoreoCourse, silent = false) {
       unidad_0_objetivos: ad.unidad_0_objetivos || "",
       manual_columns: ad.manual_columns || {},
       eval_notes: evalNotes,
+      include_diagnostico: ad.include_diagnostico !== false,
+      include_unidad_0: ad.include_unidad_0 !== false,
     },
   });
   if (res?.structuredContent) {
     state.monitoreos = res.structuredContent as unknown as MonitoreosPayload;
+    syncMonDrafts(state.monitoreos);
     state.monDirty = false;
   }
   if (!silent) {
@@ -1590,9 +1603,13 @@ function renderMonitoreosTab(): string {
     state.selectedAnnualColKey = selectedCol.key;
     const ad = state.monAnnualDrafts[mc.key] || {
       unidad_0_objetivos: annual.unidad_0_objetivos || "",
+      include_diagnostico: annual.include_diagnostico !== false,
+      include_unidad_0: annual.include_unidad_0 !== false,
       manual_columns: {},
       notes: {},
     };
+    const showDiag = ad.include_diagnostico !== false;
+    const showU0 = ad.include_unidad_0 !== false;
     const colNote = ad.notes[selectedCol.key] || {
       oa_indicador: selectedCol.oa_indicador || "",
       plan_remedial: selectedCol.plan_remedial || "",
@@ -1797,6 +1814,14 @@ function renderMonitoreosTab(): string {
             <span><strong>Activos:</strong> ${mc.active_students}</span>
             <span><strong>Retirados:</strong> ${mc.withdrawn_students_count}</span>
             <span><strong>Prom. Final Curso:</strong> <span class="fp-num">x̄ ${fmtGrade(annual.promedio_final_curso)}</span></span>
+            <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;margin-left:auto">
+              <input type="checkbox" id="chkAnualDiag" ${showDiag ? "checked" : ""} />
+              <span>Incluir Diagnóstico</span>
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer">
+              <input type="checkbox" id="chkAnualUnidad0" ${showU0 ? "checked" : ""} />
+              <span>Incluir Unidad 0</span>
+            </label>
           </div>
 
           <div class="fp-mon-master-strip" role="tablist" aria-label="Columnas del Monitoreo Anual">
@@ -1808,7 +1833,13 @@ function renderMonitoreosTab(): string {
           <div class="fp-mon-detail-head">
             <div>
               <h2 class="fp-panel-title" style="margin:0">${esc(selectedCol.name)} — Formato Final de Año</h2>
-              <div class="fp-sub">${selectedCol.mode === "auto" ? `Calculado automáticamente · Promedio ${fmtGrade(selectedCol.average)}` : "Ingreso manual (o importa Excel 1° Semestre)"}${state.monDirty ? ' · <span class="fp-text-warn">Cambios sin guardar</span>' : ""}</div>
+              <div class="fp-sub">${
+                selectedCol.key === "sintesis_2_sem" && !mc.evaluations.some((e) => e.is_synthesis)
+                  ? 'Sin columna de Síntesis marcada en 2° Semestre — puedes marcarla en "Por evaluaciones" con "Marcar Síntesis".'
+                  : selectedCol.mode === "auto"
+                    ? `Calculado automáticamente · Promedio ${fmtGrade(selectedCol.average)}`
+                    : "Ingreso manual (o sincroniza/importa Excel 1° Semestre)"
+              }${state.monDirty ? ' · <span class="fp-text-warn">Cambios sin guardar</span>' : ""}</div>
             </div>
             <div class="fp-chip-group">
               <button type="button" id="btnSaveMonAnnual" class="fp-btn fp-btn-sm" ${state.busy ? "disabled" : ""}>${ICONS.save} Guardar</button>
@@ -1831,10 +1862,14 @@ function renderMonitoreosTab(): string {
             </label>
           </div>
 
-          <label class="fp-field">
-            <span>¿Qué objetivos necesito reforzar en Unidad 0 (${esc(nextYr)})?</span>
-            <textarea id="monUnidad0Input" rows="2" class="fp-textarea" placeholder="Objetivos prioritarios para reforzar al inicio del próximo año...">${esc(ad.unidad_0_objetivos)}</textarea>
-          </label>
+          ${
+            showU0
+              ? `<label class="fp-field">
+                   <span>¿Qué objetivos necesito reforzar en Unidad 0 (${esc(nextYr)})?</span>
+                   <textarea id="monUnidad0Input" rows="2" class="fp-textarea" placeholder="Objetivos prioritarios para reforzar al inicio del próximo año...">${esc(ad.unidad_0_objetivos)}</textarea>
+                 </label>`
+              : ""
+          }
 
           ${generatedLinks}
         </section>
@@ -3957,10 +3992,31 @@ function bindEvents() {
   });
   const ensureAnnualDraft = (courseKey: string) => {
     if (!state.monAnnualDrafts[courseKey]) {
-      state.monAnnualDrafts[courseKey] = { unidad_0_objetivos: "", manual_columns: {}, notes: {} };
+      state.monAnnualDrafts[courseKey] = {
+        unidad_0_objetivos: "",
+        include_diagnostico: true,
+        include_unidad_0: true,
+        manual_columns: {},
+        notes: {},
+      };
     }
     return state.monAnnualDrafts[courseKey];
   };
+  document.getElementById("chkAnualDiag")?.addEventListener("change", (e) => {
+    if (!mc) return;
+    const ad = ensureAnnualDraft(mc.key);
+    ad.include_diagnostico = (e.target as HTMLInputElement).checked;
+    if (!ad.include_diagnostico && state.selectedAnnualColKey === "diagnostico") {
+      state.selectedAnnualColKey = "";
+    }
+    saveMonAnnual(mc, true).then(() => render());
+  });
+  document.getElementById("chkAnualUnidad0")?.addEventListener("change", (e) => {
+    if (!mc) return;
+    const ad = ensureAnnualDraft(mc.key);
+    ad.include_unidad_0 = (e.target as HTMLInputElement).checked;
+    saveMonAnnual(mc, true).then(() => render());
+  });
   document.getElementById("monAnualOaInput")?.addEventListener("input", (e) => {
     if (!mc) return;
     const ad = ensureAnnualDraft(mc.key);

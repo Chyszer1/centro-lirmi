@@ -227,6 +227,8 @@ def save_monitoreo_annual(
     unidad_0_objetivos: str = "",
     manual_columns: dict | None = None,
     eval_notes: dict | None = None,
+    include_diagnostico: bool | None = None,
+    include_unidad_0: bool | None = None,
 ) -> CallToolResult:
     monitoreo_engine.save_annual_course_config(
         DATA_DIR,
@@ -234,6 +236,8 @@ def save_monitoreo_annual(
         unidad_0_objetivos=unidad_0_objetivos,
         manual_columns=manual_columns,
         eval_notes=eval_notes,
+        include_diagnostico=include_diagnostico,
+        include_unidad_0=include_unidad_0,
     )
     data = monitoreo_engine.get_all_monitoreos(DATA_DIR)
     return CallToolResult(content=[TextContent(type="text", text="Monitoreo anual guardado")], structuredContent=data)
