@@ -960,11 +960,20 @@ def convert_to_pdf(docx_path, out_dir, lo_profile_dir):
         return None
     os.makedirs(lo_profile_dir, exist_ok=True)
     lo_uri = Path(lo_profile_dir).resolve().as_uri()
+    run_kwargs = {
+        "check": True,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if os.name == "nt":
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+        run_kwargs["startupinfo"] = si
+        run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     subprocess.run(
         [soffice, "--headless", f"-env:UserInstallation={lo_uri}", "--convert-to", "pdf", "--outdir", out_dir, docx_path],
-        check=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        **run_kwargs,
     )
     pdf_path = os.path.splitext(docx_path)[0] + ".pdf"
     return pdf_path if os.path.isfile(pdf_path) else None

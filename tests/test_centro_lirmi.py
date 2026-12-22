@@ -985,6 +985,9 @@ class CentroLirmiTests(unittest.TestCase):
         self.assertEqual(user_inst_arg, f"-env:UserInstallation={lo_profile.resolve().as_uri()}")
         self.assertIn("Centro%20Lirmi/data/lo_profile", user_inst_arg)
         self.assertNotIn(" ", user_inst_arg)
+        if os.name == "nt":
+            self.assertEqual(run_mock.call_args.kwargs.get("creationflags"), getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+            self.assertIsNotNone(run_mock.call_args.kwargs.get("startupinfo"))
 
     def test_annual_monitoreo_format_and_sem1_import(self) -> None:
         import openpyxl
