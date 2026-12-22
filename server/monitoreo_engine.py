@@ -106,6 +106,31 @@ def _annual_data_path(data_dir):
     return os.path.join(data_dir, "monitoreo_annual.json")
 
 
+def _canon_annual_key(course_key):
+    return str(course_key or "").replace("º", "°").replace("ª", "°")
+
+
+def _merge_annual_entry(dst, src):
+    if not isinstance(src, dict):
+        return dst
+    out = dict(dst or {})
+    if src.get("sem1_source") and not out.get("sem1_source"):
+        out["sem1_source"] = src["sem1_source"]
+    if src.get("unidad_0_objetivos") and not out.get("unidad_0_objetivos"):
+        out["unidad_0_objetivos"] = src["unidad_0_objetivos"]
+    if "include_diagnostico" in src and "include_diagnostico" not in out:
+        out["include_diagnostico"] = src["include_diagnostico"]
+    if "include_unidad_0" in src and "include_unidad_0" not in out:
+        out["include_unidad_0"] = src["include_unidad_0"]
+    if src.get("manual_columns"):
+        merged_m = dict(out.get("manual_columns") or {})
+        for mk, mv in src["manual_columns"].items():
+            if mk not in merged_m:
+                merged_m[mk] = mv
+        out["manual_columns"] = merged_m
+    return out
+
+
 def load_annual_data(data_dir):
     p = _annual_data_path(data_dir)
     if not os.path.exists(p):
@@ -113,19 +138,29 @@ def load_annual_data(data_dir):
     try:
         with open(p, encoding="utf-8") as f:
             data = json.load(f)
-            return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            return {}
+        normalized = {}
+        for k, v in data.items():
+            ck = _canon_annual_key(k)
+            normalized[ck] = _merge_annual_entry(normalized.get(ck), v)
+        return normalized
     except Exception:
         return {}
 
 
 def save_annual_store(data_dir, annual_map):
     os.makedirs(data_dir, exist_ok=True)
+    normalized = {}
+    for k, v in (annual_map or {}).items():
+        ck = _canon_annual_key(k)
+        normalized[ck] = _merge_annual_entry(normalized.get(ck), v) if ck in normalized else v
     p = _annual_data_path(data_dir)
     tmp = p + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(annual_map, f, ensure_ascii=False, indent=2)
+        json.dump(normalized, f, ensure_ascii=False, indent=2)
     os.replace(tmp, p)
-    return annual_map
+    return normalized
 
 
 def _merge_sem1_roster_flags(parsed, ref_students):
@@ -565,6 +600,7 @@ def _build_course_annual_monitoreo(src, active, evaluations, syn_col, course_not
     sem1_src = annual_entry.get("sem1_source")
     sem1_meta = None
     if isinstance(sem1_src, dict) and sem1_src.get("students"):
+        _merge_sem1_roster_flags(sem1_src, src.get("students", []))
         s1_students = [s for s in sem1_src.get("students", []) if not s.get("retirado")]
         s1_headers = sem1_src.get("calif_headers", [])
         s1_syn = sem1_src.get("selected_synthesis_col")

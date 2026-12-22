@@ -1190,7 +1190,7 @@ class CentroLirmiTests(unittest.TestCase):
         sem1_parsed = {
             "key": "custom::3 basico a::lenguaje::primer semestre",
             "source_path": "sem1.xls",
-            "curso": "3° Básico A",
+            "curso": "3º Básico A",
             "asignatura": "Lenguaje",
             "profesor": "Docente Prueba",
             "periodo": "PRIMER SEMESTRE - 2026",

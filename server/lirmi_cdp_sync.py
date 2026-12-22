@@ -631,8 +631,11 @@ def sync_all_courses_cdp(
                 with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
                     s1_results = list(pool.map(download_sem1_one, enumerate(info["cursos"], 1)))
 
+                def _norm_cname(val: str) -> str:
+                    return engine.norm_name(str(val or "").replace("º", "°").replace("ª", "°"))
+
                 course_by_norm = {
-                    engine.norm_name(c_item["course"]["name"]): c_item
+                    _norm_cname(c_item["course"]["name"]): c_item
                     for c_item in payload.get("courses", [])
                 }
                 sem1_by_key = {}
@@ -644,12 +647,13 @@ def sync_all_courses_cdp(
                         parsed_s1 = monitoreo_engine.parse_lirmi_excel_any_subject(xls_s)
                     except Exception:
                         continue
-                    matched_c = course_by_norm.get(engine.norm_name(parsed_s1.get("curso") or cname_s)) or course_by_norm.get(engine.norm_name(cname_s))
+                    matched_c = course_by_norm.get(_norm_cname(parsed_s1.get("curso") or cname_s)) or course_by_norm.get(_norm_cname(cname_s))
                     if matched_c:
                         monitoreo_engine._merge_sem1_roster_flags(parsed_s1, matched_c.get("students", []))
                         target_key = f"sync::{matched_c['course']['name']}"
                     else:
-                        target_key = f"sync::{parsed_s1.get('curso') or cname_s}"
+                        raw_c = str(parsed_s1.get("curso") or cname_s).replace("º", "°").replace("ª", "°").strip()
+                        target_key = f"sync::{raw_c}"
                     syn_s1 = engine.resolve_synthesis_col(parsed_s1, subject=parsed_s1.get("asignatura"))
                     if not syn_s1 and parsed_s1.get("calif_headers"):
                         syn_s1 = parsed_s1["calif_headers"][-1]
